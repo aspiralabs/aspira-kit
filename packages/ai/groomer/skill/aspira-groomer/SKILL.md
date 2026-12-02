@@ -2,7 +2,6 @@
 name: aspira-groomer
 description: Groom a Feature card's Idea in rounds before it reaches Ready: Idea, with the official groomer agent. It finds what the repository already has for the idea, asks the product decisions the Idea leaves open, records the answers on the card's Grooming Decisions page and, once the human confirms, writes the Decisions and Terms into the card's Idea and moves the card to Shortlist. By default the rounds run inside this Claude Code session, in chat; with --cloud it runs the groomer as a separate process. Use for /aspira-groomer or requests to groom an idea or a card.
 argument-hint: [<ticket ID | Notion URL>] [--cloud] [--force-pull] [--force-run] [--guidelines FILE] [--repo DIR] [--take-recommended] [--autonomous] [--parent-run RUN:NONCE]
-disable-model-invocation: true
 ---
 
 # Groomer

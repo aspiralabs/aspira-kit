@@ -2,7 +2,6 @@
 name: aspira-planner
 description: Turn a reviewed business spec into concrete implementation tasks and unit/integration test checklists by calling the Aspira planner agent. By default the pipeline runs inside this Claude Code session; with --cloud it runs the planner as a separate process. Use for /aspira-planner or requests to generate an implementation plan with this agent.
 argument-hint: [<ticket ID | Notion URL> | <spec.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--parent-run RUN:NONCE]
-disable-model-invocation: true
 ---
 
 # Spec to plan

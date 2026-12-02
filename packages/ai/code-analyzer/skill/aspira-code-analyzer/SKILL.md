@@ -2,7 +2,6 @@
 name: aspira-code-analyzer
 description: Run every static analyzer a repository uses (ESLint, tsc, Prettier, Biome, Ruff, mypy, gofmt, go vet, cargo clippy, RuboCop and the project's own lint/typecheck scripts), auto-fix, let the official code-analyzer fix the rest, and loop until clean. Works on a whole repository or one app inside it. By default the analyzers run from the agent's code and this Claude Code session is the fix model; with --cloud it runs code-analyzer as a separate process. Use for /aspira-code-analyzer or requests to clean up lint and type errors across a repo with this agent.
 argument-hint: [<ticket ID | Notion URL> [--app DIR] | <repo-path | app-dir | github-url | owner/name> --no-ticket] [--cloud] [--force-pull] [--push] [--parent-run RUN:NONCE]
-disable-model-invocation: true
 ---
 
 # Static analysis

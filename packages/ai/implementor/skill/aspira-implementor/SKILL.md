@@ -2,7 +2,6 @@
 name: aspira-implementor
 description: Implement a feature test-first under the Aspira engineering rules in Notion, from a planner plan, a spec or a ticket, with the official implementor agent. By default the agent's own procedure runs inside this Claude Code session on the local checkout, with subagents for the parallel lanes; with --cloud it launches the implementor agent on the GitHub repository and reports back. Use for /aspira-implementor or requests to implement, build or execute a plan, spec or ticket.
 argument-hint: [<ticket ID | Notion URL> | <plan.review | plan.reviewed.md | spec.md> --no-ticket] [--cloud] [--force-pull] [--repo owner/name | --repo DIR] [--ref BRANCH] [--pr] [--max-parallel N] [--serial] [--guidelines FILE] [--parent-run RUN:NONCE]
-disable-model-invocation: true
 ---
 
 # Aspira implementor
