@@ -26,6 +26,8 @@ export const orgRules = {
     'error',
     { patterns: [{ group: ['@radix-ui/*'], message: 'Import the wrapped component from @aspiralabs/ui.' }] },
   ],
+  // Use the app's confirmation modal, never a browser dialog.
+  'no-alert': 'error',
   'aspiralabs/no-palette-colors': 'error',
   'unicorn/filename-case': ['error', { case: 'kebabCase', ignore: [/^\[.*\]\.tsx?$/, /^_/] }],
   '@typescript-eslint/no-explicit-any': 'error',
