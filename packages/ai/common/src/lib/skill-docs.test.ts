@@ -51,10 +51,12 @@ function parseFrontmatter(text: string): Record<string, string> {
   return frontmatter
 }
 
-describe('SKILL.md frontmatter: disable-model-invocation (T68, F44)', () => {
-  it.each(LAUNCHER_SKILLS)('$name: the launcher skill declares disable-model-invocation: true', ({ path }) => {
+// David 2026-12-01 reversed F44: a session may start a launcher skill itself, so it runs the agent
+// locally instead of falling back to the cloud.
+describe('SKILL.md frontmatter: model-invocable (reverses T68, F44)', () => {
+  it.each(LAUNCHER_SKILLS)('$name: the launcher skill does not declare disable-model-invocation', ({ path }) => {
     const frontmatter = parseFrontmatter(readSkill(path))
-    expect(frontmatter['disable-model-invocation']).toBe('true')
+    expect(frontmatter['disable-model-invocation']).toBeUndefined()
   })
 
   it("the implementor cloud agent's own agent/skills SKILL.md does not declare disable-model-invocation", () => {

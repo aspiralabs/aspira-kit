@@ -39,8 +39,8 @@ it('keeps the agent procedure eve loads, carrying every step of the contract', a
 
 it('is a Claude Code skill that only launches the agent or steps --local, and names the agent files as the authority', async () => {
   const skill = await readFile(join(skillDir, 'SKILL.md'), 'utf8')
-  // User-invoked only (F44): the model never starts it on its own initiative.
-  expect(skill).toMatch(/^---\nname: aspira-implementor\ndescription: .+\nargument-hint: .+\ndisable-model-invocation: true\n---\n/)
+  // Model-invocable since 2026-12-01 (reverses F44): a session may start it itself.
+  expect(skill).toMatch(/^---\nname: aspira-implementor\ndescription: .+\nargument-hint: .+\n---\n/)
   expect(skill).toContain(PROCEDURE)
   expect(skill).toContain(INSTRUCTIONS)
   for (const term of ['scripts/implementor.sh start', 'scripts/implementor.sh local', '--local', '`knowledge`', '--guidelines', '--finish', 'general-purpose', 'in one message']) expect(skill).toContain(term)

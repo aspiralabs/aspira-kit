@@ -2,7 +2,6 @@
 name: aspira-spec-writer
 description: The one spec step. From an idea (a Feature Board ticket at Ready: Idea, a file, a Notion page or inline text) it explores the repository, writes a draft in the Aspira spec contract and runs the official spec review on it; from In Review: Spec it reviews the answered spec again, so a spec is reviewed once per round, never twice. By default the pipeline runs inside this Claude Code session; with --cloud it runs spec-writer as a separate process on Claude and OpenAI models. Use for /aspira-spec-writer or requests to write or re-review a spec.
 argument-hint: [<ticket ID | Notion URL> | <idea.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--parent-run RUN:NONCE]
-disable-model-invocation: true
 ---
 
 # Spec writer

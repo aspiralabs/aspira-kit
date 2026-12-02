@@ -39,6 +39,8 @@ Seven model calls a round, all but one on Opus. A review that settles in two rou
 
 ## Run
 
+In a project, run `/aspira-pr-reviewer <ticket | PR URL --no-ticket>` in Claude Code: the review runs inside the session, seats as subagents, with no gateway key. What follows is the cloud path (`--cloud`) and development of the agent itself.
+
 Needs Node 24 and a Vercel AI Gateway key in `.env.local` (copy `.env.example`). `GITHUB_TOKEN` in the environment for private repos and for API rate limits.
 
 ```bash

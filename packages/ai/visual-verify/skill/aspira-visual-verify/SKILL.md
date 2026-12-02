@@ -2,7 +2,6 @@
 name: aspira-visual-verify
 description: Open the pages of a built feature in a real Chrome and check them against the acceptance criteria: a screenshot per page, console errors and failed requests on the feature's own routes, data fields that are empty or a dash, clipped cells and columns, and the primary actions. Runs as the visual-verify stage of /aspira-build-feature right after the implementor, or on its own as a report-only run. Use for /aspira-visual-verify or requests to check the built feature in the browser, click through it, or look at what the tests cannot.
 argument-hint: <ticket ID | Notion URL>
-disable-model-invocation: true
 ---
 
 # Aspira visual-verify

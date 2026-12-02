@@ -3,7 +3,6 @@ name: aspira-build-feature
 description: Run the AI-DLC pipeline end to end for a Feature Board ticket, from wherever it is to a reviewed and merged PR, by stepping the official build-feature driver and running each stage it prints as a subagent of this Claude Code session. It is the one /aspira-* skill that orchestrates other skills instead of launching an agent. Use for /aspira-build-feature or requests to build a feature, run the whole AI-DLC on a ticket, or take a ticket from idea to PR.
 argument-hint: <ticket ID | Notion URL> [--cloud] [--autonomous] [--run RUNID] [--force-run] [--finish] [--approve <step> --reason "<why>"]
 model: fable
-disable-model-invocation: true
 ---
 
 # Aspira build-feature

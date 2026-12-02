@@ -2,7 +2,6 @@
 name: aspira-pr-reviewer
 description: Run the official pr-reviewer agent on a pull request (a GitHub PR or a local branch) and report its result. By default the agent pipeline runs inside this Claude Code session, using the agent's own instruction files; with --cloud it launches pr-reviewer as a separate process. Use for /aspira-pr-reviewer or requests to review a PR or branch with this agent.
 argument-hint: [<ticket ID | Notion URL> | <github-pr | repo-path> --no-ticket] [--cloud] [--force-pull] [--branch B] [--base main] [--max-rounds N] [--max-cost USD] [--since DIR] [--no-comment] [--yes] [--parent-run RUN:NONCE]
-disable-model-invocation: true
 ---
 
 # PR review
@@ -29,7 +28,7 @@ Flags both modes take: `--max-rounds N` caps the rounds; `--max-cost USD` is the
 | | Default | `--cloud` |
 | --- | --- | --- |
 | Where the model work runs | subagents of this Claude Code session | `pr-reviewer`, a separate eve process |
-| Models | this session's model, for every seat and Quinn | as configured in the agent's `agent.ts` files |
+| Models | each task's `model`: the seats default to opus, Quinn to sonnet; aspira.json `models` `pr-reviewer.<seat>` overrides | as configured in the agent's `agent.ts` files |
 | Instructions | the same files, read from disk on every `local` call | the agent's files |
 | Guidelines | `local` runs `load-knowledge` itself, once per review, before any seat | `load-knowledge` fetches them from Notion |
 | Cost | this session's usage, not itemized; `--max-cost` is recorded, not enforced | Vercel AI Gateway, itemized in `cost.md`; `--max-cost` stops the run |
