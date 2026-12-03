@@ -20,12 +20,13 @@ import { gateSummaryLines } from '#build-feature/gate.ts'
 import { visualVerifySummaryLines } from '#build-feature/visual-verify.ts'
 import { MODELS, type ModelName } from '#build-feature/models.ts'
 import { modeLine, RESUME, STEPS } from '#build-feature/route.ts'
+import { sizeTierLines } from '#build-feature/size-tier.ts'
 import type { RunState, StepRecord } from '#build-feature/run-state.ts'
 import { tableRows, type Cell } from '#build-feature/telemetry.ts'
 
 export type BuildSummaryTicket = { id: string; title: string; url: string }
 /** A run state as a caller hands it to the renderer: the fields this module never reads (card, overrides, queue, afterAsks, phases) are optional, since a run that stopped before its first resolution, or a hand-built fixture, may not carry them. */
-export type SummaryRunState = Omit<RunState, 'card' | 'overrides' | 'queue' | 'afterAsks' | 'phases'> & Partial<Pick<RunState, 'card' | 'overrides' | 'queue' | 'afterAsks' | 'phases'>>
+export type SummaryRunState = Omit<RunState, 'card' | 'overrides' | 'queue' | 'afterAsks' | 'phases' | 'sizeTier'> & Partial<Pick<RunState, 'card' | 'overrides' | 'queue' | 'afterAsks' | 'phases' | 'sizeTier'>>
 export type RenderBuildSummaryInput = {
   ticket: BuildSummaryTicket
   state: SummaryRunState
@@ -129,6 +130,8 @@ async function statusLines(input: RenderBuildSummaryInput, resume: string): Prom
   const card = state.card ?? null
   if (card !== null) lines.push(`Card: ${card.status} (${card.url})`, '')
   if (run !== undefined) lines.push(modeLine(run.mode, run.autonomous), ...(run.worktree === undefined ? [] : [`Worktree: ${run.worktree}`]), '')
+  const tier = sizeTierLines({ sizeTier: state.sizeTier ?? null })
+  if (tier.length > 0) lines.push(...tier, '')
   const visual = await visualVerifySummaryLines(state, repo, app)
   if (visual.length > 0) lines.push(...visual, '')
   const gate = gateSummaryLines(state)

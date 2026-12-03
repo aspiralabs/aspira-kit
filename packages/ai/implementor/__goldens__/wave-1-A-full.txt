@@ -125,9 +125,20 @@ Report, in this shape:
 ]
 ```
 
-- Read these in full before writing code: <root>/repo/AGENTS.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/REQUIRED.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/agent-instructions.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/approved-technologies.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/common-patterns.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/review-verification.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/testing-standards.md
+- Read these in full before writing code: <root>/repo/AGENTS.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/REQUIRED.md (only for a rule the text below lacks)
 - Rules that apply here: 
   - TS-001 MUST be typed.
+- Their text, from REQUIRED.md:
+
+TS-001 MUST be typed.
+<table header-row="true">
+<tr><td>Any code change</td><td><mention-page url="https://app.notion.com/p/3e73e59b225800000000000000000010"/>, <mention-page url="https://app.notion.com/p/3e73e59b225800000000000000000011"/></td></tr>
+</table>
+Lessons go to <mention-page url="https://app.notion.com/p/3e73e59b225800000000000000000099"/>.
+
+---
+
+- Topic pages (open one when a rule above or REQUIRED.md's routing table points to it for this work): <root>/repo/specs/cart/implementation/implementation.local/knowledge/agent-instructions.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/approved-technologies.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/common-patterns.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/review-verification.md, <root>/repo/specs/cart/implementation/implementation.local/knowledge/testing-standards.md
 - UI: none
 - WRITE SCOPE (the only files you may create or modify):
   - src/price.test.ts

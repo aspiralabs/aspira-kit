@@ -69,6 +69,8 @@ const groomDecisionFields = z.object({
     tickedBy: z.union([z.object({ kind: z.literal('notion'), id: z.string() }), z.object({ kind: z.literal('session') })]).optional(),
     prerequisites: z.array(z.string()).optional(),
     flag: z.enum(['twoTicks', 'twoNewTicks']).optional(),
+    /** NOM-79: the recommended option adds behavior the idea never asked for; under take-recommended or autonomous it becomes a may-go-on follow-up, never taken. Optional, absent reads as false. */
+    addsScope: z.boolean().optional(),
 })
 
 type DecisionFields = z.infer<typeof groomDecisionFields>

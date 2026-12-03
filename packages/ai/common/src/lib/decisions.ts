@@ -20,13 +20,19 @@ export const decisionSchema = z
     reasoning: text,
     /** One sentence: why the author, not the agent, decides this. */
     whyYours: text,
+    /**
+     * True when the recommended option adds behavior the idea never asked for (a pull-to-refresh on a
+     * nav entry, NOM-79 S4-1). Optional; absent reads as false, so every decision written before it parses.
+     * Under take-recommended or autonomous such a decision is recorded as a follow-up, never taken.
+     */
+    addsScope: z.boolean().optional(),
   })
   .refine((decision) => decision.options.includes(decision.recommended), { path: ['recommended'], message: 'recommended must be one of the options' })
 export type Decision = z.infer<typeof decisionSchema>
 
 /** The rule, stated once; every prompt that asks for decisions quotes it. */
 export const DECISION_RULE =
-  'every decision left to the author is written as: the question in one sentence; the options (at least two); recommended, one of the options, with reasoning in one sentence; and whyYours, one sentence on why it is the author\'s call and not the agent\'s'
+  'every decision left to the author is written as: the question in one sentence; the options (at least two); recommended, one of the options, with reasoning in one sentence; whyYours, one sentence on why it is the author\'s call and not the agent\'s; and addsScope true when the recommended option adds behavior the idea did not ask for (it is then a follow-up, never taken on the author\'s behalf)'
 
 /** open: nobody has answered. author: the author ticked an option. agent: the agent took the recommended option to keep going. */
 export type DecidedBy = 'open' | 'author' | 'agent'
@@ -134,6 +140,23 @@ export const openDecisions = <T extends DecisionRecord>(decisions: readonly T[])
 
 /** A decision an agent settled itself: the recommended option, already taken. */
 export const takenDecision = (id: string, decision: Decision): DecisionRecord => ({ ...decision, id, decidedBy: 'agent', answer: decision.recommended })
+
+/** True when the decision's recommended option adds scope the idea never asked for (absent: false). */
+export const addsScope = (decision: { addsScope?: boolean | undefined }): boolean => decision.addsScope === true
+
+/**
+ * Take-recommended with the scope guard (NOM-79): every open decision is taken as recommended, except
+ * one whose recommended option adds scope, which leaves the list as a follow-up: non-blocking, never
+ * taken on the author's behalf. Decided ones stay as they are.
+ */
+export function takeRecommendedGuarded<T extends DecisionRecord>(decisions: readonly T[]): { decisions: DecisionRecord[]; followUps: DecisionRecord[] } {
+  const followUps = decisions.filter((decision) => decision.decidedBy === 'open' && addsScope(decision))
+  const kept = decisions.filter((decision) => !followUps.includes(decision))
+  return { decisions: kept.map((decision) => (decision.decidedBy === 'open' ? takenDecision(decision.id, decision) : decision)), followUps: [...followUps] }
+}
+
+/** One line of a spec's `## Skipped / Follow-ups` for a decision recorded as a follow-up. */
+export const followUpLine = (decision: Pick<DecisionRecord, 'id' | 'question' | 'recommended'>): string => `- ${decision.id} — ${decision.question.replace(/\s+/g, ' ').trim()} Recommended: ${decision.recommended}. Not taken: it adds scope the idea did not ask for; a follow-up for the author.`
 
 // ---------------------------------------------------------------------------------------------
 // Grooming Decisions: the groomer's living record on the card (KIT-8). The page is the only

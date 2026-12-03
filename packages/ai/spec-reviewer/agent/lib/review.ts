@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { RESEARCH_RULE } from '@aspiralabs/ai/common/lib/research-rule'
 import { DECISION_RULE, SETTLED_DECISIONS_RULE, decisionSchema } from '@aspiralabs/ai/common/lib/decisions'
-import type { Lens } from '@aspiralabs/ai/common/lib/lenses'
+import { LENSES, type Lens } from '@aspiralabs/ai/common/lib/lenses'
+import { criticTier, MAX_REVIEWERS, type RiskKind, type SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 import { WHAT_THIS_MEANS_RULE, severitySchema, whatThisMeansSchema } from '@aspiralabs/ai/common/lib/severity'
 
 const evidence = z.array(z.string().min(1))
@@ -43,6 +44,22 @@ export function openGapsOf(gaps: readonly Gap[], synthesis: Pick<Synthesis, 'gap
     return !resolution || resolution.status === 'unresolved' || !resolution.evidence.length
   })
 }
+
+/**
+ * The XS/S critic's output (NOM-79): one phase that reviews and reconciles at once, so it carries the
+ * review fields (reviewSchema) and the reconciliation fields (synthesisSchema) together; the pipeline
+ * splits it back into one review and one synthesis, so artifacts, decisions, edits and the benchmark
+ * read it as before. `unlinkedFeatures`: the Feature ids that trace to nothing the groomed idea asked
+ * for; code moves them under `## Skipped / Follow-ups`. The reconciliation fields default to empty so
+ * the ask for still-missing rule rows (checks only) validates too.
+ */
+export const criticSchema = reviewSchema.extend({
+  edits: synthesisSchema.shape.edits.default([]),
+  gapResolutions: synthesisSchema.shape.gapResolutions,
+  dispositions: synthesisSchema.shape.dispositions.default([]),
+  unlinkedFeatures: z.array(z.string().regex(/^F\d+$/)).default([]),
+})
+export type Critic = z.infer<typeof criticSchema>
 
 export type Synthesis = Omit<z.infer<typeof synthesisSchema>, 'gapResolutions' | 'dispositions'> & { gapResolutions?: z.infer<typeof synthesisSchema>['gapResolutions']; dispositions: (Omit<Disposition, 'decision'> & { decision?: Disposition['decision'] })[] }
 
@@ -98,6 +115,47 @@ export const lenses: Record<Lens, string> = {
 }
 export type { Lens }
 export const lensRules: Record<Lens, number[]> = { security: [14, 15, 16, 17, 20], architecture: [2, 3, 4, 6, 19], data: [7, 8, 9, 21], behavior: [5, 10, 11, 12, 13, 25], ui: [18], acceptance: [22, 23, 24] }
+
+/**
+ * Which review seats run for a tier (NOM-79). Absent tier: the full path (research, all six lenses,
+ * reconciliation), exactly as before tiers. xs: the critic alone. s: one lens (ui for UI work, else
+ * behavior) and the critic. m: research, four lenses picked by the risk signals, reconciliation.
+ * l: research, all six lenses, reconciliation.
+ */
+export type ReviewSeats = { research: boolean; lenses: Lens[]; critic: boolean; synthesis: boolean }
+export function reviewSeats(tier: SizeTier | undefined, signals: { risks?: readonly RiskKind[]; uiRequired?: boolean } = {}): ReviewSeats {
+  if (tier === undefined || tier === 'l') return { research: true, lenses: [...LENSES], critic: false, synthesis: true }
+  if (criticTier(tier)) return { research: false, lenses: tier === 's' ? [signals.uiRequired ? 'ui' : 'behavior'] : [], critic: true, synthesis: false }
+  const risks = new Set(signals.risks ?? [])
+  const wanted: Lens[] = ['architecture', 'acceptance']
+  if (risks.has('api') || risks.has('auth') || risks.has('env-config')) wanted.push('security')
+  if (risks.has('schema') || risks.has('migration')) wanted.push('data')
+  if (signals.uiRequired) wanted.push('ui')
+  wanted.push('behavior', ...LENSES)
+  const picked = [...new Set(wanted)].slice(0, MAX_REVIEWERS[tier])
+  return { research: true, lenses: LENSES.filter((lens) => picked.includes(lens)), critic: false, synthesis: true }
+}
+
+/** The lens rules the critic owns: the acceptance contract always, the UI rule for UI work, the security and data rules when explore flagged a risk. */
+export function criticLensRules(signals: { risky?: boolean; uiRequired?: boolean }): number[] {
+  return [...lensRules.acceptance, ...(signals.uiRequired ? lensRules.ui : []), ...(signals.risky ? [...lensRules.security, ...lensRules.data] : [])]
+}
+
+/** The critic's task (NOM-79): trace, scope, a risk check only when flagged, then reconcile its own findings as the reconciliation would. */
+export function criticInstructions(args: { tier: SizeTier; assigned: readonly string[]; risky: boolean; uiRequired: boolean; lensRan: boolean }): string {
+  return [
+    `You are the one critic of a ${args.tier.toUpperCase()} change: a small change gets this one review seat instead of research, six specialist lenses and a reconciliation. Be brief and exact.`,
+    'Check, in order:',
+    '(a) Trace: every Feature under ### Features traces to the groomed idea (IDEA below): its done list, its ### Decisions, or what it plainly asks. List each Feature id that traces to none of them in unlinkedFeatures; code moves those under ## Skipped / Follow-ups, so do not edit them out yourself.',
+    '(b) Scope: no invented behavior. A control, gesture, state, setting, notification or data the idea never asked for (a pull-to-refresh on a nav entry, say) is a finding; when it is a whole Feature, list it in unlinkedFeatures, otherwise fix it with an edit that removes it. Never add a Feature.',
+    args.risky ? '(c) Safety: explore flagged a risk (RISK below). Check authorization on every route the change touches, private fields in responses, tenant/user isolation and destructive data paths; each gap is a finding.' : '(c) Safety: explore flagged no risk; skip the security and data review.',
+    ...(args.uiRequired ? ['UI: consult the Aspira component catalog (list_components, get_component) for the controls the spec proposes and record each read in uiEvidence; reuse @aspiralabs/ui, never a local copy.'] : []),
+    `Report one checks row per assigned rule: ${args.assigned.join(', ') || 'none'}; a rule that does not apply still needs its own row with a one-line reason. Other rules are recorded as not applicable by tier by code.`,
+    `Then reconcile, as the reconciliation phase would: your findings are numbered C1, C2, ... in the order you list them${args.lensRan ? ', and the specialist findings in the REVIEW RECORD keep their ids' : ''}. Give EVERY finding id a disposition (applied with editIds, rejected with counter-evidence, duplicate of an applied/author finding, or author with a decision). Edits are exact, non-overlapping before/after replacements against ORIGINAL SPEC; every edit is referenced by an applied finding. ${args.lensRan ? 'Give every G-numbered gap in the REVIEW RECORD a gapResolution. ' : ''}An author decision is only for a real product choice; its decision follows the decision rule, with addsScope true when the recommended option adds behavior the idea did not ask for.`,
+    'Keep the acceptance contract: ## Intent and F-numbered, observable business Features. Do not add a technical Tests checklist; the planner owns it. Return compact structured output, no prose.',
+  ].join('\n')
+}
+
 export function checkedRuleIds(value: string): string[] {
   return [...value.matchAll(/([A-Z]{2,10})-(\d+(?:\/\d+)*)/g)].flatMap((m) => m[2]!.split('/').map((n) => `${m[1]}-${n}`))
 }

@@ -1,7 +1,7 @@
 ---
 name: aspira-spec-writer
 description: The one spec step. From an idea (a Feature Board ticket at Ready: Idea, a file, a Notion page or inline text) it explores the repository, writes a draft in the Aspira spec contract and runs the official spec review on it; from In Review: Spec it reviews the answered spec again, so a spec is reviewed once per round, never twice. By default the pipeline runs inside this Claude Code session; with --cloud it runs spec-writer as a separate process on Claude and OpenAI models. Use for /aspira-spec-writer or requests to write or re-review a spec.
-argument-hint: [<ticket ID | Notion URL> | <idea.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--parent-run RUN:NONCE]
+argument-hint: [<ticket ID | Notion URL> | <idea.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE]
 disable-model-invocation: true
 ---
 
@@ -37,10 +37,10 @@ The default stays in this session. Use `--cloud` when the spec should be reviewe
 ## Default: run the pipeline in this session
 
 ```bash
-<skill-dir>/scripts/spec-writer.sh local [<ticket> | <idea.md> --no-ticket] [--force-pull] [--guidelines /absolute/REQUIRED.md] [--repo DIR] [--output DIR] [--finish] [--verify] [--take-recommended] [--parent-run RUN:NONCE] [--attach JSON]
+<skill-dir>/scripts/spec-writer.sh local [<ticket> | <idea.md> --no-ticket] [--force-pull] [--guidelines /absolute/REQUIRED.md] [--repo DIR] [--output DIR] [--finish] [--verify] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE] [--attach JSON]
 ```
 
-`--take-recommended` takes every decision the review leaves open as the agent's recommended option instead of waiting on the author.
+`--take-recommended` takes every decision the review leaves open as the agent's recommended option instead of waiting on the author, except one whose recommended option adds scope the idea did not ask for: that one is listed under the spec's `## Skipped / Follow-ups`. `--size xs|s|m|l` sets the size tier instead of the one read from what the change touches; it never goes below m for a change touching an API route, auth, a schema, a migration or env/config. `--full-review` runs the full path whatever the tier. Both are for local only. An XS change gets one `critic` task (on sonnet), an S change one specialist and the critic side by side, instead of research, six specialists and reconciliation; XS keeps at most 5 Features and S 8, the rest move under `## Skipped / Follow-ups`.
 
 When aspira.json has `"useCodebaseMap": true` (off when absent), the run uses the codebase map: a missing or stale map is built at the start of the run, the brief for the files the idea touches goes into the draft and the review, and the report says `Codebase map: used` or `Codebase map: not used (<reason>)`. A failed build never stops the run.
 
@@ -48,13 +48,15 @@ Each `local` call is one synchronous step. It makes no model calls: it prints JS
 
 The engineering guidelines are mandatory, local mode included: `local` runs `load-knowledge` itself, once per run, with `NOTION_TOKEN` from the environment, the app's `.env.local` or the project's `.env.local`, and never asks this session to fetch them. A truncated or missing guideline page stops the run, naming it; with no token the run ends `blocked`. `--guidelines` takes only a `REQUIRED.md` that `load-knowledge` wrote, still where it wrote it; any other file, a `trace/` copy included, is refused.
 
+Every task carries `agentPrompt`, the exact message to launch its subagent with: one `general-purpose` subagent per task, model `<task.model>`, with `agentPrompt` as the message and nothing else. Launch every task of a stage in one message.
+
 1. **Board** (first, with a ticket). `stage: "board"` lists the board work for this session to perform with the Notion MCP, as data in `actions`. A `resolve` action names the ticket and the board: fetch the ticket and write `ticket.md` at `write` in exactly the `format` given. A `pull` action names a child page and the file to write it to as plain markdown. A `set` action and a `move` action name the property and the Status to set on the ticket page, and `then` says what to update in `ticket.md` afterwards. Perform every action, then call `local` again; the driver reads `ticket.md`, refuses when its Status is not one the step runs from, and lists what is still missing until the folder is in sync. Never move a card anywhere the stage does not list.
 2. **Knowledge.** `local`'s own `load-knowledge` step already built the folder, or `blocked` names what to set. Run `local` again once it is set, or pass the same `--guidelines` snapshot to every call.
-3. **Explore** (write mode only). `stage: "explore"`, one task per area the idea names, launched **in one message**. Each task names its `model`: launch one `general-purpose` subagent per task, model `<task.model>`, with this message: `Read <prompt> in full and follow it exactly. Write your JSON result to <output>. Reply with one line.`
-4. **Draft** (write mode only). `stage: "draft"`, one task, the same way.
-5. **Review research.** `stage: "research"`, one task, the same way. In review mode this is the first model stage.
-6. **Specialists.** `stage: "specialists"`, six tasks. Launch all six subagents **in one message**, one per task, with the same message. The `ui` task needs the `aspiralabs-ui` MCP; its prompt says what to do without it.
-7. **Reconciliation.** `stage: "reconciliation"`, the `synthesis` task, the same way.
+3. **Explore** (write mode only). `stage: "explore"`, one task per area the idea names.
+4. **Draft** (write mode only). `stage: "draft"`, one task.
+5. **Review research.** `stage: "research"`, one task (M and L). In review mode this is the first model stage.
+6. **Specialists.** `stage: "specialists"`, the tier's lenses (six on L, four on M). The `ui` task needs the `aspiralabs-ui` MCP; its prompt says what to do without it.
+7. **Critic or reconciliation.** `stage: "critic"` on XS (the critic) and S (the specialist and the critic, side by side), or `stage: "reconciliation"`, the `synthesis` task, on M and L. On S, a `critic` task can follow once more when the two seats' own reconciliations do not merge.
 8. **Report.** The last call prints `status`, `mode` (`write` or `review`), `dir`, `spec`, `draft`, `findings`, `problems` and `authorDecisions`, and, with a ticket, `ticketSpec` (the copy of the reviewed spec at `spec.md` in the working folder) and `board` again (stage `board-end`): the `push` of that `spec.md` to the ticket as the page `Spec`, of `spec.reviewed/spec.reviewed.md` as `Spec Reviewed`, of `trace/decisions.md` as `Spec Review Decisions` for `needs-author` (create each page, or replace the content of the page with that title; then record its URL in the Pages table of `ticket.md`) and, from `In Progress: Spec`, the success `move`; nothing after a failed run. Perform them with the Notion MCP, then run the command in `board.verify.command` (`local <ticket> --verify`): the driver checks `ticket.md` shows the expected Status, completes `trace/board.json`, records the Spec Reviewed page's last-edited time in the export, and prints the report lines with the run status and exit code the export reported. If a push fails, say so with the local path of the spec and still make the move the stage lists, if any. Report it as the file named in `orchestrator` says, with the open author decisions and their options from `trace/decisions.md`.
 
 A task that comes back with an `error` wrote an output that failed its schema: send that error back once, to the same subagent or a new one with the same message plus the error. If it fails again or a subagent cannot finish, run `local ... --finish` to export what exists with the missing phases recorded as failures. The work directory, `<output>.local/`, holds the knowledge folder, prompts and outputs between steps and is removed after export; every prompt and output is kept in `trace/calls.json`, the rules used (source, files and hashes) in `trace/review.json`, and every board action with the Status before and after in `trace/board.json`. If the idea, the spec, the guidelines or the repository change mid-run, `local` refuses to continue; delete the work directory to start again.

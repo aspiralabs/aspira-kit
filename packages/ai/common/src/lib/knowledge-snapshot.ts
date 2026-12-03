@@ -48,6 +48,16 @@ export function renderProvenance(input: { fetchedAt: string; rootUrl: string; ro
   return `${HEADER_OPEN}\n${JSON.stringify(payload, null, 2)}${HEADER_CLOSE}\n`
 }
 
+/**
+ * The guidelines without their provenance header (NOM-79 speed): the header is a few KB of page ids and
+ * hashes that verifySnapshot reads and no model needs, so a phase prompt carries the rules only.
+ */
+export function withoutProvenance(text: string): string {
+  if (!text.startsWith(HEADER_OPEN)) return text
+  const end = text.indexOf(HEADER_CLOSE)
+  return end === -1 ? text : text.slice(end + HEADER_CLOSE.length).replace(/^\s*\n/, '')
+}
+
 /** Reads the header back off the top of `text`. Returns null when `text` does not begin with a parseable header. */
 export function parseProvenance(text: string): Provenance | null {
   if (!text.startsWith(HEADER_OPEN)) return null

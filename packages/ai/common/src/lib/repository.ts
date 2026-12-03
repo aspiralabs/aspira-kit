@@ -90,6 +90,144 @@ export function packetIndex(spec: string, files: Map<string, string>): string {
   return `SOURCE ALREADY READ (research had every file below in full; its facts and touch list carry what the plan needs from them. Open one again only for a line they do not give):\n${lines.join('\n')}`
 }
 
+/** The planner's source budget (NOM-79 speed): the most bytes of source a packet inlines, and the lines kept around each cited line. */
+export const SOURCE_BUDGET_BYTES = 60_000
+export const SOURCE_WINDOW_LINES = 40
+/** A file at most this long is inlined whole; a longer one only in windows around its cited lines (or its head, when nothing cites a line). */
+const SOURCE_WHOLE_LINES = 120
+const SOURCE_HEAD_LINES = 60
+
+export type SourcePacketOptions = {
+  /** The files the change touches (the spec's blast radius, the exploration's touches); empty: the spec's own full-path references. */
+  focus?: readonly string[]
+  /** Texts whose `path:line` citations pick the windows (exploration facts); the spec's own citations always count. */
+  facts?: readonly string[]
+  budgetBytes?: number
+  window?: number
+  /** Only focus files under one of these directories (one explorer's area). */
+  within?: readonly string[]
+  /** A file at most this many lines is inlined whole (default SOURCE_WHOLE_LINES); a longer one only in windows. */
+  wholeLines?: number
+  /** The most OTHER CANDIDATE FILES listed by name; the rest are counted. */
+  maxOthers?: number
+}
+
+/**
+ * The source budget a --local phase gets by tier (NOM-79 round 2): XS and S inline only short files whole
+ * and ±10- or ±12-line windows around the cited lines of the rest, within 6KB and 9KB; M and L ±30-line
+ * windows within 24KB (files over 80 lines in windows), so the prompt file stays under Claude Code's 25k-token Read cap. Cloud runs keep
+ * the default budget.
+ */
+export const LOCAL_SOURCE_BUDGET: Record<'xs' | 's' | 'm' | 'l', Pick<SourcePacketOptions, 'budgetBytes' | 'window' | 'wholeLines' | 'maxOthers'>> = {
+  xs: { budgetBytes: 6_000, window: 10, wholeLines: 30, maxOthers: 15 },
+  s: { budgetBytes: 9_000, window: 12, wholeLines: 30, maxOthers: 20 },
+  m: { budgetBytes: 24_000, window: 30, wholeLines: 80 },
+  l: { budgetBytes: 24_000, window: 30, wholeLines: 80 },
+}
+
+/** The test files beside a source file: `<stem>.test.*` / `<stem>.spec.*` in its directory or a `__tests__` directory next to it. */
+export function directTests(path: string, files: Iterable<string>): string[] {
+  const slash = path.lastIndexOf('/')
+  const dir = slash < 0 ? '' : path.slice(0, slash)
+  const stem = path.slice(slash + 1).replace(/\.[^.]+$/, '').replace(/\.(?:test|spec)$/, '')
+  if (/\.(?:test|spec)\.[^.]+$/.test(path)) return []
+  const dirs = new Set([dir, dir ? `${dir}/__tests__` : '__tests__', dir.includes('/') ? `${dir.slice(0, dir.lastIndexOf('/'))}/__tests__` : '__tests__'])
+  const out: string[] = []
+  for (const file of files) {
+    const at = file.lastIndexOf('/')
+    const name = file.slice(at + 1)
+    if (dirs.has(at < 0 ? '' : file.slice(0, at)) && new RegExp(`^${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?:test|spec)\\.[cm]?[jt]sx?$`).test(name)) out.push(file)
+  }
+  return out.sort()
+}
+
+/** The 1-based line ranges the texts cite in `file` (`file:12`, `file:12-30`, a suffix of the path counts). */
+function citedLines(file: string, texts: readonly string[]): [number, number][] {
+  const out: [number, number][] = []
+  for (const text of texts) for (const match of text.matchAll(/((?:[\w@.()[\]-]+\/)*[\w@.()[\]-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g)) {
+    const cited = match[1]!.replace(/^\.\//, '')
+    if (cited !== file && !file.endsWith(`/${cited}`)) continue
+    const start = Number(match[2])
+    out.push([start, Math.max(start, Number(match[3] ?? match[2]))])
+  }
+  return out
+}
+
+/** One file as the budgeted packet shows it: whole when short, else line windows around its cited lines, else its head. */
+function sourceBlock(file: string, text: string, texts: readonly string[], window: number, whole: number = SOURCE_WHOLE_LINES): string {
+  const lines = text.split('\n')
+  const numbered = (from: number, to: number) => lines.slice(from - 1, to).map((line, index) => `${from + index}: ${line}`).join('\n')
+  if (lines.length <= whole) return `SOURCE ${file} (${lines.length} lines)\n${numbered(1, lines.length)}`
+  const cited = citedLines(file, texts)
+  const head = Math.min(SOURCE_HEAD_LINES, Math.max(whole, 30))
+  if (!cited.length) return `SOURCE ${file} (${lines.length} lines; lines 1-${head} shown, nothing cites a line in it: read the rest with read_files when you need it)\n${numbered(1, head)}`
+  const ranges = cited.map(([start, end]) => [Math.max(1, start - window), Math.min(lines.length, end + window)] as [number, number]).sort((a, b) => a[0] - b[0])
+  const merged: [number, number][] = []
+  for (const range of ranges) {
+    const last = merged.at(-1)
+    if (last && range[0] <= last[1] + 1) last[1] = Math.max(last[1], range[1])
+    else merged.push([...range])
+  }
+  return `SOURCE ${file} (${lines.length} lines; windows ${merged.map(([a, b]) => `${a}-${b}`).join(', ')} around the cited lines: read the rest with read_files when you need it)\n${merged.map(([a, b]) => numbered(a, b)).join('\n...\n')}`
+}
+
+/** The files a budgeted packet is about: the focus that exists (or the spec's full-path references), then their direct tests. */
+export function sourceFocus(spec: string, files: Map<string, string>, options: Pick<SourcePacketOptions, 'focus' | 'within'> = {}): string[] {
+  const named = (options.focus ?? []).map((path) => path.trim().replace(/^\.\//, '').replace(/[:#].*$/, '')).filter((path) => files.has(path))
+  const base = named.length ? named : [...new Set([...spec.matchAll(/`([^`\n]+)`/g)].map((match) => match[1]!.split('?')[0]!.replace(/[:#].*$/, '')).filter((path) => files.has(path)))]
+  const within = options.within?.length ? options.within.map((dir) => dir.replace(/\/+$/, '')) : null
+  const inArea = (path: string) => !within || within.some((dir) => dir === '.' ? !path.includes('/') : path === dir || path.startsWith(`${dir}/`))
+  const focus = [...new Set(base)].filter(inArea)
+  return [...new Set([...focus, ...focus.flatMap((path) => directTests(path, files.keys()))])]
+}
+
+/**
+ * The planner's source packet with a budget (NOM-79 speed): only the files the change touches and
+ * their direct tests are inlined, short ones whole and long ones in line windows around the lines the
+ * spec and the facts cite, up to `budgetBytes` in all. Every other file the selection would have pulled
+ * in (schema, auth policy, first-hop imports, producers) is listed by name and size only: the read
+ * tools stay available for it. A packet that used to inline twenty whole files, most of them irrelevant
+ * to a nav-label change, inlines what the change touches.
+ */
+export function sourcePacket(spec: string, files: Map<string, string>, options: SourcePacketOptions = {}): string {
+  const { ordered, producerFacts } = packetSelection(spec, files)
+  const budget = options.budgetBytes ?? SOURCE_BUDGET_BYTES
+  const window = options.window ?? SOURCE_WINDOW_LINES
+  const texts = [spec, ...(options.facts ?? [])]
+  const focus = sourceFocus(spec, files, options)
+  const parts: string[] = []
+  const overBudget: string[] = []
+  let used = 0
+  for (const file of focus) {
+    const block = sourceBlock(file, files.get(file)!, texts, window, options.wholeLines)
+    if (used + block.length > budget) { overBudget.push(`- ${file} (${files.get(file)!.split('\n').length} lines; over the source budget)`); continue }
+    parts.push(block)
+    used += block.length
+  }
+  const inlined = new Set(focus)
+  const allOthers = ordered.filter((file) => !inlined.has(file)).map((file) => `- ${file} (${files.get(file)!.split('\n').length} lines)`)
+  const others = options.maxOthers !== undefined && allOthers.length > options.maxOthers ? [...allOthers.slice(0, options.maxOthers), `- ... and ${allOthers.length - options.maxOthers} more (search for them)`] : allOthers
+  const focusNote = focus.length ? `the ${focus.length} file${focus.length === 1 ? '' : 's'} the change touches and their direct tests, whole when ${options.wholeLines === undefined ? 'short' : `at most ${options.wholeLines} lines`} and otherwise in windows of ${window} lines around the cited lines, within ${Math.round(budget / 1000)}KB` : 'no touched file is known yet, so nothing is inlined'
+  const relevant = producerFacts.filter((fact) => focus.some((file) => fact.startsWith(`${file} `)))
+  return [
+    `Source packet (budgeted): ${focusNote}. It is not exhaustive: read a caller or a path it leaves out when the work needs it, with read_files in line windows or search.`,
+    ...(relevant.length ? [`CURRENT PRODUCER LINKS (literal source observations; check applicability):\n${relevant.slice(0, 30).join('\n')}`] : []),
+    ...parts,
+    ...(overBudget.length ? [`TOUCHED FILES OVER THE BUDGET (read them with read_files):\n${overBudget.join('\n')}`] : []),
+    ...(others.length ? [`OTHER CANDIDATE FILES (by name only: schema, policy, imports and producers the spec's references reach; open one only when the work needs it):\n${others.join('\n')}`] : []),
+  ].join('\n\n')
+}
+
+/** The budgeted packet as an index for the phases after research: what it inlined and what it named, no content. */
+export function sourcePacketIndex(spec: string, files: Map<string, string>, options: Pick<SourcePacketOptions, 'focus' | 'within'> = {}): string {
+  const focus = sourceFocus(spec, files, options)
+  const { ordered } = packetSelection(spec, files)
+  const all = [...new Set([...focus, ...ordered])]
+  if (!all.length) return ''
+  const shown = new Set(focus)
+  return `SOURCE ALREADY IN RESEARCH'S PACKET (files marked "inlined" were there whole or in line windows around the cited lines, the rest by name; research's facts and touch list carry what the plan needs from them. Open one only for a line they do not give):\n${all.map((file) => `- ${file} (${files.get(file)!.split('\n').length} lines${shown.has(file) ? ', inlined' : ''})`).join('\n')}`
+}
+
 /** An area of the repository a spec touches, for one parallel explorer: its directory and the packet files under it. */
 export type ExploreArea = { name: string; files: string[] }
 
@@ -101,12 +239,14 @@ const areaOf = (file: string): string => {
 }
 
 /**
- * The areas of the packet's files, largest first, at most `max`: the smallest areas are folded into the
+ * The areas of the packet's files (of the touched files and their tests, when `focus` names any), largest first, at most `max`: the smallest areas are folded into the
  * last one. Fewer than two areas means there is nothing to split, and research reads on its own.
  */
-export function exploreAreas(spec: string, files: Map<string, string>, max = 4): ExploreArea[] {
+export function exploreAreas(spec: string, files: Map<string, string>, max = 4, focus?: readonly string[]): ExploreArea[] {
   const groups = new Map<string, string[]>()
-  for (const file of packetSelection(spec, files).ordered) groups.set(areaOf(file), [...(groups.get(areaOf(file)) ?? []), file])
+  // With a known touch list (NOM-79 speed) the explorers split what the change touches, not every file the selection reaches.
+  const known = focus?.length ? sourceFocus(spec, files, { focus }) : []
+  for (const file of known.length ? known : packetSelection(spec, files).ordered) groups.set(areaOf(file), [...(groups.get(areaOf(file)) ?? []), file])
   const areas = [...groups.entries()].map(([name, list]) => ({ name, files: list })).sort((a, b) => b.files.length - a.files.length || a.name.localeCompare(b.name))
   if (areas.length < 2) return []
   if (areas.length <= max) return areas
@@ -172,7 +312,8 @@ export async function repository(root: string, signal?: AbortSignal) {
   const status = (await run('git', ['-C', base, 'status', '--porcelain'], { signal })).stdout.trim()
   const instructions = [...files].filter(([p]) => /(^|\/)(AGENTS|CLAUDE)\.md$/.test(p) || /agent\/constraints\.md$/.test(p)).map(([p, text]) => `SOURCE ${p}\n${text}`).join('\n\n')
   return {
-    files, tracked, commit, dirty: status.length > 0, gaps, instructions, packet: (spec: string) => evidencePacket(spec, files), packetIndex: (spec: string) => packetIndex(spec, files), areas: (spec: string) => exploreAreas(spec, files),
+    files, tracked, commit, dirty: status.length > 0, gaps, instructions, packet: (spec: string) => evidencePacket(spec, files), packetIndex: (spec: string) => packetIndex(spec, files), areas: (spec: string, focus?: readonly string[]) => exploreAreas(spec, files, 4, focus),
+    sourcePacket: (spec: string, options?: SourcePacketOptions) => sourcePacket(spec, files, options), sourcePacketIndex: (spec: string, options?: Pick<SourcePacketOptions, 'focus' | 'within'>) => sourcePacketIndex(spec, files, options),
     tools: {
       list_files: tool({ description: 'List available snapshot paths matching a substring. Refine when truncated.', inputSchema: z.object({ contains: z.string() }), execute: async ({ contains }) => {
         const matches = [...files.keys()].filter((p) => p.toLowerCase().includes(contains.toLowerCase()))

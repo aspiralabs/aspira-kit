@@ -4,6 +4,7 @@ import { agentVersion, recordAgentVersion } from '@aspiralabs/ai/common/lib/agen
 import { exitCodeFor, type RunStatus } from '@aspiralabs/ai/common/lib/run-status'
 import { afterRun, attachArg, beforeRun, handleRunError, KnowledgePrerequisiteError, sessionUsageStep, UsageError, verifyRun, type DriverContext, type DriverTicketArgs } from '@aspiralabs/ai/common/lib/ticket-driver'
 import { writeBoardTrace } from '@aspiralabs/ai/common/lib/ticket-flow'
+import { parseSizeFlag } from '@aspiralabs/ai/common/lib/size-tier'
 import { runLocal } from '../agent/lib/local.ts'
 
 // One step of a --local plan. The ticket comes first: the `board` stage (resolve, pull, claim) is
@@ -13,7 +14,7 @@ import { runLocal } from '../agent/lib/local.ts'
 // output file) or, once both phases are done, the exported plan with the end-of-run board actions.
 // --verify is the last step: ticket.md must show the Status the end stage expected. --finish
 // exports what exists as incomplete. Every step names the agent package that ran (`agent`).
-const usage = 'Usage: pnpm run plan:local --repo <absolute-repo> (--ticket [ID | URL] | --no-ticket <absolute-spec>) [--output DIR] [--guidelines REQUIRED.md] [--packet FILE] [--force-pull] [--verify] [--finish] [--parent-run RUN:NONCE] [--attach JSON]'
+const usage = 'Usage: pnpm run plan:local --repo <absolute-repo> (--ticket [ID | URL] | --no-ticket <absolute-spec>) [--output DIR] [--guidelines REQUIRED.md] [--packet FILE] [--force-pull] [--verify] [--finish] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE] [--attach JSON]'
 const SKILL = 'planner' as const
 
 /** The session usage report of a --local hand run: <export>/trace/session-usage.json (KIT-19, F9). */
@@ -25,9 +26,11 @@ let driverArgs: DriverTicketArgs = {}
 try {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { repo: { type: 'string' }, ticket: { type: 'string' }, 'no-ticket': { type: 'string' }, output: { type: 'string' }, guidelines: { type: 'string' }, 'force-pull': { type: 'boolean' }, verify: { type: 'boolean' }, finish: { type: 'boolean' }, 'take-recommended': { type: 'boolean' }, 'parent-run': { type: 'string' }, attach: { type: 'string' }, packet: { type: 'string' } },
+    options: { repo: { type: 'string' }, ticket: { type: 'string' }, 'no-ticket': { type: 'string' }, output: { type: 'string' }, guidelines: { type: 'string' }, 'force-pull': { type: 'boolean' }, verify: { type: 'boolean' }, finish: { type: 'boolean' }, 'take-recommended': { type: 'boolean' }, 'parent-run': { type: 'string' }, attach: { type: 'string' }, packet: { type: 'string' }, size: { type: 'string' }, 'full-review': { type: 'boolean' } },
   })
   if (values.repo === undefined || positionals.length > 0 || (values.ticket !== undefined && values['no-ticket'] !== undefined)) throw new UsageError(usage)
+  let size: ReturnType<typeof parseSizeFlag>
+  try { size = parseSizeFlag(values.size) } catch (error) { throw new UsageError(`${error instanceof Error ? error.message : String(error)}\n${usage}`) }
   const repo = values.repo
   context = { skill: SKILL, repo }
   driverArgs = { positional: values['no-ticket'] ?? values.ticket, noTicket: values['no-ticket'] !== undefined, forcePull: values['force-pull'], parentRun: values['parent-run'] }
@@ -50,6 +53,7 @@ try {
         ...(values.guidelines === undefined ? {} : { guidelinesPath: values.guidelines }),
         ...(values.packet === undefined ? {} : { packetPath: values.packet }),
         finish: values.finish === true, takeRecommended: values['take-recommended'] === true,
+        ...(size === undefined ? {} : { size }), ...(values['full-review'] === true ? { fullReview: true } : {}),
       })
       // The knowledge could not be loaded: blocked, reported and noted by handleRunError (F52).
       if (!result.pending && result.status === 'blocked') throw new KnowledgePrerequisiteError(result.reason)

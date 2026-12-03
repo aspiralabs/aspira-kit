@@ -34,6 +34,8 @@ export const TIME_BASES = ['model+tools', 'model-only'] as const
 export const TOOL_COUNT_BASES = ['turn toolCalls entries', 'agent tool uses'] as const
 /** The one usage-scope value per agent whose usage source leaves some model calls out (telemetry-sources.ts USAGE_SCOPES). */
 export const USAGE_SCOPE_VALUES = ['groomer-model-turns', 'spec-writer-model-turns', 'spec-reviewer-model-turns', 'planner-model-turns'] as const
+/** The size tiers a run may carry (NOM-79; size-tier.ts SIZE_TIERS): computed by code, never free text. */
+export const SIZE_TIER_VALUES = ['xs', 's', 'm', 'l'] as const
 /** The run modes the resource names. */
 export const MODES = ['local', 'default', 'cloud'] as const
 
@@ -63,6 +65,8 @@ export type SpanAttributes = {
   'aspira.usage_scope'?: (typeof USAGE_SCOPE_VALUES)[number]
   'aspira.partial'?: boolean
   'aspira.orchestration.duration_ms'?: number
+  /** NOM-79: the size tier the run's spec writer computed (or --size set). */
+  'aspira.size_tier'?: (typeof SIZE_TIER_VALUES)[number]
 }
 
 /**
@@ -94,11 +98,11 @@ export const PHASE_NAMES = [
   // groomer
   'facts', 'round', 'summary',
   // spec-writer
-  'explore', 'draft', 'review',
+  'explore', 'draft', 'review', 'critic',
   // spec-reviewer
   'research', 'synthesis', ...LENSES,
   // planner
-  'planning',
+  'planning', 'planning-lite',
   // pr-reviewer seats
   'ava', 'cole', 'dex', 'iris', 'nova', 'quinn', 'reba',
 ] as const
@@ -273,6 +277,8 @@ function extraAttributes(extra: SpanAttributes | undefined): OtlpAttribute[] {
   const scope = extra['aspira.usage_scope'] === undefined ? null : inSet(USAGE_SCOPE_VALUES, extra['aspira.usage_scope'])
   if (scope !== null) out.push(str('aspira.usage_scope', scope))
   if (measured(extra['aspira.orchestration.duration_ms'])) out.push(int('aspira.orchestration.duration_ms', extra['aspira.orchestration.duration_ms']))
+  const tier = extra['aspira.size_tier'] === undefined ? null : inSet(SIZE_TIER_VALUES, extra['aspira.size_tier'])
+  if (tier !== null) out.push(str('aspira.size_tier', tier))
   return out
 }
 

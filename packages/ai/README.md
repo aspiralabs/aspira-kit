@@ -118,7 +118,7 @@ The `AGENTS.md`, `CLAUDE.md`, `.mcp.json` and settings templates ship in this pa
 `aspira.json` `models` sets which model, and how much reasoning, each part of a run gets. It is for experiments: a key left out keeps the kit's default, so an empty map changes nothing. Two kinds of key:
 
 - **A build-feature role**: `groomer`, `spec-writer`, `planner`, `implementor`, `code-analyzer`, `pr-reviewer`, `pr-reviewer-verifier`, `fix`, `knowledge`, `notion-push`, `orchestrator`. It sets the step's own subagent.
-- **`<step>.<phase>`**: one kind of task a step prints. The phases are `groomer.round` and `groomer.summary`; `spec-writer.explore`, `spec-writer.draft`, `spec-writer.research`, `spec-writer.specialists` and `spec-writer.reconciliation`; `planner.explore`, `planner.research`, `planner.planning` and `planner.repair`; `implementor.orchestrator` and `implementor.worker`; `code-analyzer.fix`; and `pr-reviewer.<seat>`.
+- **`<step>.<phase>`**: one kind of task a step prints. The phases are `groomer.round` and `groomer.summary`; `spec-writer.explore`, `spec-writer.draft`, `spec-writer.research`, `spec-writer.specialists`, `spec-writer.critic` (the XS/S critic) and `spec-writer.reconciliation`; `planner.explore`, `planner.research`, `planner.planning` (which also sets the XS `planning-lite` and the S `research-plan` task) and `planner.repair`; `implementor.orchestrator` and `implementor.worker`; `code-analyzer.fix`; and `pr-reviewer.<seat>`.
 
 A value is a model (`fable`, `opus`, `sonnet`, `haiku`) or `{ "model": …, "effort": … }`, either field optional. `effort` is the Agent tool's reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. `low` is the closest to reasoning off. A build-feature run refuses an unknown role, step, model or effort before its first step. The defaults: explorers (`spec-writer.explore`, `planner.explore`) on haiku, review specialists, repair passes and implementor workers on sonnet, draft, research, planning and reconciliation on opus.
 
@@ -329,6 +329,21 @@ Aspira Labs agents, built on [eve](https://vercel.com/eve). One folder per agent
 | `packages/ai/implementor` | `implementor` | `specs/agents-implementor.md` | builds a plan test-first, parallel lanes |
 | `packages/ai/build-feature` | — (skill-only, no eve agent) | KIT-11 | orchestrates the other skills' steps into one AI-DLC run, idea to merge-ready PR |
 | `packages/ai/visual-verify` | — (skill-only, no eve agent) | KIT-58 | opens a UI-touching build in a real browser before the gate; also a standalone report-only run |
+
+### Size tiers: XS fast track (NOM-79)
+
+The spec writer reads a size tier (`xs`, `s`, `m`, `l`) from the files its explore phase says the change touches (`touches`), with no model call (`common/src/lib/size-tier.ts`): XS is one app, three files or fewer, UI/copy/nav only. A change touching an API route, auth, a schema, a migration or env/config is at least M, and an override never takes it below. An exploration with no touch list runs the full path.
+
+| Tier | Spec review | Feature cap | Planner |
+| --- | --- | --- | --- |
+| XS | one `critic` (reviews and reconciles) | 5 | reuses the spec writer's exploration, one `planning-lite`, no correction pass |
+| S | one lens beside the critic, in one stage | 8 | reuses the spec writer's exploration, one `research-plan` phase, one correction pass only when the plan fails its checks |
+| M | research, four lenses picked by risk, reconciliation | none | unchanged (two correction passes) |
+| L | research, six lenses, reconciliation | none | unchanged |
+
+Every review phase gets a compact packet (groomed decisions, explore `file:line` facts, the touched areas' paths, and only its own rules' guideline text) instead of the full guidelines and the run packet's path map. Rules no seat of the tier runs are recorded as `n/a by tier` checks rows. Features over the cap, or tracing to nothing the groomed idea asked for, move under the spec's `## Skipped / Follow-ups`; under `--take-recommended`, a decision whose recommended option has `addsScope: true` is a follow-up there, never taken. `--size xs|s|m|l` and `--full-review` on `/aspira-spec-writer`, `/aspira-planner` and `/aspira-build-feature` (default mode only) override the tier or force the full path. The tier is in each export's `trace/review.json` and `run-analysis.md`, the Build Summary and the `aspira.size_tier` telemetry attribute.
+
+`--local` prompt files (NOM-79 round 2) fit one Read: the repository's root CLAUDE.md and the files it `@imports` (AGENTS.md) are named, not inlined, when the session works in the repository (the launchers pass its directory as `ASPIRA_SESSION_CWD`), and XS/S keep only the gotchas about the touched paths when it does not; the guidelines' provenance header, glossary terms nobody uses and groomed decisions the spec already carries are left out; XS/S list only the touched files and their siblings and get ±10- or ±12-line source windows within 6KB or 9KB (M and L 24KB); output schemas are one line. A prompt that is still too big goes into continuation files, and every task prints `agentPrompt`, the exact message: one Read per file, the output written with the Write tool. XS and S rule checks may group the rules that do not apply to the touched paths into one `n/a: ...` check; on M and L such a group covers nothing.
 
 ### Skills: one pattern for every agent
 

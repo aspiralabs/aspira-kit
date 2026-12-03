@@ -6,6 +6,7 @@ import { applyPlanPatch, mergeDecisions, planPatchSchema, planSchema, problemSev
 import { allowedPath } from '@aspiralabs/ai/common/lib/repository'
 import { countBySeverity, findingsHeader, severityHeading, sortBySeverity } from '@aspiralabs/ai/common/lib/severity'
 import { specFeatures } from '@aspiralabs/ai/common/lib/spec'
+import type { SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 
 const text = z.string().trim().min(1)
 /** A product question for the spec's author: the question, the options, the recommended one and why it is theirs. */
@@ -62,7 +63,67 @@ export function citedPath(citation: string, files: Map<string, string>): string 
   return source !== undefined && start > 0 && end >= start && end <= source.split('\n').length ? line[1]! : null
 }
 
-export function validatePlan(plan: Plan, spec: string, files: Map<string, string>, tracked: Set<string> = new Set(files.keys())): string[] {
+/**
+ * A correction pass's patch merged into the plan, with one mechanical link filled (NOM-79 round 2,
+ * candidate-3): a case the patch adds or changes that no tests task lists, whose file exactly one
+ * tests task writes (a create or modify change of its path), is added to that task's testIds. Without
+ * a writing task the case fails validation whatever else holds, so the link can only remove errors;
+ * featureIds and dependencies are left to the patch and validatePlan still checks them.
+ */
+export function applyRepairPatch(plan: Plan, patch: PlanPatch): Plan {
+  const merged = applyPlanPatch(plan, patch)
+  const patched = new Set(patch.tests.map((test) => test.id))
+  const tasks = merged.tasks.map((task) => ({ ...task, testIds: [...task.testIds] }))
+  for (const test of merged.tests) {
+    if (!patched.has(test.id) || tasks.some((task) => task.kind === 'tests' && task.testIds.includes(test.id))) continue
+    const writers = tasks.filter((task) => task.kind === 'tests' && task.changes.some((change) => change.path === test.path && change.operation !== 'delete'))
+    if (writers.length === 1) writers[0]!.testIds.push(test.id)
+  }
+  return planSchema.parse({ ...merged, tasks })
+}
+
+/**
+ * The XS planner's output (NOM-79): a flat list of the files to change and the tests to write, plus the
+ * verification commands. Code turns it into a valid Plan (litePlanToPlan): one tests task, one
+ * implementation task, one verification task, so no ordering or dependency graph is left to a model.
+ */
+const features = z.array(z.string().regex(/^F\d+$/)).min(1)
+export const litePlanSchema = z.object({
+  summary: text,
+  files: z.array(z.object({ operation: z.enum(['create', 'modify', 'delete']), path: text, symbols: z.array(text).min(1), featureIds: features, instructions: text, evidence: z.array(text).min(1) })).min(1),
+  tests: z.array(z.object({ kind: z.enum(['unit', 'integration']).default('unit'), path: text, featureIds: features, setup: text, action: text, assertions: z.array(text).min(1), evidence: z.array(text).min(1) })).min(1),
+  testCommands: z.array(text).min(1),
+  verifyCommands: z.array(text).min(1),
+  decisions: z.array(decisionSchema).default([]),
+  gaps: z.array(text).default([]),
+  notes: z.array(text).optional(),
+})
+export type LitePlan = z.infer<typeof litePlanSchema>
+
+/** The lite plan as a Plan: P1 writes every test, P2 makes every change after it, P3 verifies after both. */
+export function litePlanToPlan(lite: LitePlan, tracked: ReadonlySet<string>): Plan {
+  const all = <T>(rows: readonly { featureIds: T[] }[]): T[] => [...new Set(rows.flatMap((row) => row.featureIds))]
+  const tests = lite.tests.map((test, i) => ({ id: `T${i + 1}`, kind: test.kind, path: test.path, featureIds: test.featureIds, setup: test.setup, action: test.action, assertions: test.assertions }))
+  const testIds = tests.map((test) => test.id)
+  const testPaths = [...new Set(lite.tests.map((test) => test.path))]
+  const testChanges = testPaths.map((path) => {
+    const rows = lite.tests.filter((test) => test.path === path)
+    return { operation: tracked.has(path) ? ('modify' as const) : ('create' as const), path, symbols: [`${rows.length} test case${rows.length === 1 ? '' : 's'}`], instructions: `Write ${tests.filter((test) => test.path === path).map((test) => test.id).join(', ')}; run them to see them fail first.`, evidence: [...new Set(rows.flatMap((row) => row.evidence))] }
+  })
+  const implementationFeatures = all(lite.files)
+  const tasks: Plan['tasks'] = [
+    { id: 'P1', title: 'Write the tests', kind: 'tests', featureIds: all(lite.tests), dependsOn: [], testIds, changes: testChanges, commands: lite.testCommands, outcome: 'The new tests exist and fail for the missing behavior.' },
+    { id: 'P2', title: 'Make the change', kind: 'implementation', featureIds: implementationFeatures, dependsOn: ['P1'], testIds: tests.filter((test) => test.featureIds.some((id) => implementationFeatures.includes(id))).map((test) => test.id), changes: lite.files.map(({ featureIds: _features, ...change }) => change), commands: lite.testCommands, outcome: lite.summary },
+    { id: 'P3', title: 'Verify', kind: 'verification', featureIds: [...new Set([...all(lite.tests), ...implementationFeatures])], dependsOn: ['P1', 'P2'], testIds, changes: [], commands: lite.verifyCommands, outcome: 'Every test, type check and lint passes and each Feature is observable.' },
+  ]
+  return planSchema.parse({ summary: lite.summary, tasks, tests, checks: [], decisions: lite.decisions, gaps: lite.gaps, ...(lite.notes === undefined ? {} : { notes: lite.notes }) })
+}
+
+/**
+ * Structural checks. `tier` xs (NOM-79): a lite plan needs at least one test per Feature and a
+ * verification command, not a unit and an integration test each; everything else is checked as for every tier.
+ */
+export function validatePlan(plan: Plan, spec: string, files: Map<string, string>, tracked: Set<string> = new Set(files.keys()), options: { tier?: SizeTier } = {}): string[] {
   const errors: string[] = []
   const features = new Set(specFeatures(spec).items.map((item) => item.id))
   const tasks = new Map(plan.tasks.map((task) => [task.id, task]))
@@ -72,7 +133,7 @@ export function validatePlan(plan: Plan, spec: string, files: Map<string, string
   for (const row of [...plan.tasks, ...plan.tests]) {
     if (new Set(row.featureIds).size !== row.featureIds.length || row.featureIds.some((id) => !features.has(id))) errors.push(`Invalid feature references: ${row.id}`)
   }
-  for (const kind of ['unit', 'integration']) if (!plan.tests.some((test) => test.kind === kind)) errors.push(`Missing ${kind} tests`)
+  if (options.tier !== 'xs') for (const kind of ['unit', 'integration']) if (!plan.tests.some((test) => test.kind === kind)) errors.push(`Missing ${kind} tests`)
   const seen = new Set<string>()
   const ancestors = new Map<string, Set<string>>()
   const existing = new Set([...files.keys(), ...tracked])

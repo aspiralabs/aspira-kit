@@ -74,6 +74,8 @@ import { baseBranchOf, step8Phase } from '#build-feature/step8.ts'
 import { renderBuildSummary } from '#build-feature/summary.ts'
 import { shown, system } from '#build-feature/system.ts'
 import { runSpans } from '#build-feature/telemetry.ts'
+import { readSizeTier, sizeFacts } from '#build-feature/size-tier.ts'
+import type { SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 import { carryTicketFolder, existingWorktree, insideWorktree, isolateIn, linkAspira, locate, prepareWorktree, ticketTypeOf, worktreePath, type Place } from '#build-feature/worktree.ts'
 
 export const STAGE_KINDS = ['resolve', 'approval', 'overrides', 'worktree', 'step', 'ask', 'move', 'set-pr', 'visual-verify', 'gate', 'step10', 'fix', 'release-row', 'merge', 'summary', 'telemetry', 'end'] as const
@@ -100,6 +102,10 @@ export type DriverInput = {
   mode: Mode
   /** --autonomous (KIT-24): no human gate. Not with --cloud; a continuing call keeps what its run started with. */
   autonomous: boolean
+  /** NOM-79: --size xs|s|m|l, passed to the spec writer and the planner; a continuing call keeps what its run started with. */
+  size?: SizeTier
+  /** NOM-79: --full-review, passed to the spec writer and the planner. */
+  fullReview?: boolean
   /** KIT-83: --approve <step> --reason "<why>": the author accepts that step's output as it is now, typed by the human on a new invocation. */
   approve?: { step: ApprovableStep; reason: string }
   /** --no-ticket: a run on a repo with no card. A client root has no repo to name for it, so it refuses (KIT-68, F13). */
@@ -112,7 +118,7 @@ const aspiraSchema = z.looseObject({ board: z.string().optional(), repository: z
 export type Aspira = z.infer<typeof aspiraSchema>
 
 /** What every handler works from. */
-export type Ctx = { input: DriverInput; folder: string; dir: string; runId: string; aspira: Aspira | null; resume: string; mode: Mode; autonomous: boolean }
+export type Ctx = { input: DriverInput; folder: string; dir: string; runId: string; aspira: Aspira | null; resume: string; mode: Mode; autonomous: boolean; /** NOM-79. */ size?: SizeTier; fullReview?: boolean }
 
 /** A handler's result: the state to write and the stage to print; `ctx` when the run moved into the ticket's worktree (written there). */
 type Out = { state: RunState; stage: Stage; ctx?: Ctx }
@@ -877,12 +883,13 @@ async function route(ctx: Ctx, state: RunState): Promise<Out> {
     analyzed: analyzedApps(state, await readImplementorApps(ctx.folder)),
     mode: ctx.mode,
     autonomous: ctx.autonomous,
+    ...sizeFacts(ctx),
     merged: mergeRecordOf(state) !== null,
   }
   // statusFlow false (KIT-68, F6): the card's Status carries nothing, so the working folder's files pick the stage.
   let next: Route
   if (ctx.aspira?.statusFlow === false) {
-    const routed = await routeRunState(ctx.folder, { id: ctx.input.id, app: facts.app, mode: ctx.mode, autonomous: ctx.autonomous })
+    const routed = await routeRunState(ctx.folder, { id: ctx.input.id, app: facts.app, mode: ctx.mode, autonomous: ctx.autonomous, ...sizeFacts(ctx) })
     if (routed.needsAuthor !== undefined) {
       const message = `${ctx.input.id}: grooming is confirmed, but ${routed.needsAuthor.length === 1 ? 'a follow-up blocks' : 'follow-ups block'} the build. Resolve ${routed.needsAuthor.length === 1 ? 'it' : 'them'} on the Grooming Decisions page, then run again: ${routed.needsAuthor.map((item) => `${item.id}: ${item.question}`).join('; ')}`
       return stop(ctx, state, message, { stopped: true, reason: { kind: 'human-gate' }, failure: { action: 'groomer', message } })
@@ -1151,6 +1158,9 @@ async function acceptStep(ctx: Ctx, state: RunState, pending: Pending, answer: u
     ...(result.counts === undefined ? {} : { counts: result.counts }),
   }
   let next: RunState = { ...state, steps: [...state.steps, record] }
+  // NOM-79: the tier the spec writer or planner export recorded, kept in the run state for the summary and telemetry.
+  const tier = step === 'spec-writer' || step === 'planner' ? await readSizeTier(ctx.folder, step) : null
+  if (tier !== null) next = { ...next, sizeTier: tier }
   if (result.verdict === 'continue' && isDecisionStep(step)) {
     const collected = await collectTakenDecisions(step, { folder: ctx.folder, runId: ctx.runId })
     if (!collected.ok) return stop(ctx, next, collected.message, { stopped: true, reason: { kind: 'unexpected-error' }, failure: { action: step, command, message: collected.message } })
@@ -1280,7 +1290,7 @@ async function startRun(ctx: Ctx, state: RunState): Promise<Out> {
   refuseInProgress(ctx.input, state)
   const replaced = state.inProgress?.runId
   const runs = state.runs.map((run) => (run.runId === replaced ? { ...run, endedAt: now, ended: 'replaced' } : run))
-  const run = { runId: ctx.runId, command: invoked(ctx.input), startedAt: now, endedAt: null, ended: null, mode: ctx.mode, autonomous: ctx.autonomous, ...(replaced === undefined ? {} : { replaced }), ...(ctx.input.approve === undefined ? {} : { approve: ctx.input.approve }) }
+  const run = { runId: ctx.runId, command: invoked(ctx.input), startedAt: now, endedAt: null, ended: null, mode: ctx.mode, autonomous: ctx.autonomous, ...(ctx.size === undefined ? {} : { size: ctx.size }), ...(ctx.fullReview ? { fullReview: true } : {}), ...(replaced === undefined ? {} : { replaced }), ...(ctx.input.approve === undefined ? {} : { approve: ctx.input.approve }) }
   const opened: RunState = { ...state, runs: [...runs, run], inProgress: { runId: ctx.runId, startedAt: now }, pending: null, card: null, queue: [], afterAsks: null, failure: null }
   // The replaced run ends here, so its telemetry file is written here, from the state read (KIT-19 F13); this run attaches it.
   const started = replaced === undefined ? opened : (await writeRunTelemetry(ctx, opened, replaced, now, 'replaced')).state
@@ -1405,7 +1415,8 @@ export async function nextStage(input: DriverInput): Promise<Stage> {
     refuseInProgress(input, state)
     // Every skill the driver runs (the steps and KIT-58's visual-verify) is refused at the start, before any stage or record.
     await checkKitVersion(input.repo)
-    const ctx: Ctx = { ...base, runId: await reserveNewRunId(initialFolder, state, input.now), mode: input.mode, autonomous: input.autonomous, resume: RESUME(input.id, input.mode, input.autonomous) }
+    if ((input.size !== undefined || input.fullReview === true) && input.mode !== 'local') throw new Refusal(`--size and --full-review do not apply with --cloud; run it in this session: ${RESUME(input.id, 'local', input.autonomous)}`)
+    const ctx: Ctx = { ...base, runId: await reserveNewRunId(initialFolder, state, input.now), mode: input.mode, autonomous: input.autonomous, ...(input.size === undefined ? {} : { size: input.size }), ...(input.fullReview ? { fullReview: true } : {}), resume: RESUME(input.id, input.mode, input.autonomous) }
     return save(ctx, await startRun(ctx, state))
   }
   // --approve is the human's own word on a new invocation (KIT-83, as KIT-20 for the run-start approval): a continuing call never carries one.
@@ -1417,7 +1428,7 @@ export async function nextStage(input: DriverInput): Promise<Stage> {
   if (run === undefined) throw new Refusal(`${input.id} has no build-feature run ${runId}; start one with ${fallback}`)
   const resume = RESUME(input.id, run.mode, run.autonomous)
   const aspira = await readAspira(input.repo)
-  let ctx: Ctx = { ...base, runId, aspira: aspira.ok ? aspira.aspira : null, mode: run.mode, autonomous: run.autonomous, resume }
+  let ctx: Ctx = { ...base, runId, aspira: aspira.ok ? aspira.aspira : null, mode: run.mode, autonomous: run.autonomous, ...(run.size === undefined ? {} : { size: run.size }), ...(run.fullReview ? { fullReview: true } : {}), resume }
   if (state.inProgress?.runId !== runId) {
     if (input.finish && run.end !== undefined) {
       // A run ended before its end recorded a reason reads as it did then: finished, or cut short.

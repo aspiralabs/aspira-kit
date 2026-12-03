@@ -30,7 +30,7 @@ const CONFIGS: Record<string, Record<string, unknown> | null> = {
   },
 }
 
-const PHASES = ['explore:app', 'draft', 'research', ...Object.keys(lenses), 'synthesis']
+const PHASES = ['explore:app', 'draft', 'research', ...Object.keys(lenses), 'critic', 'synthesis']
 const MODES = ['write', 'review'] as const
 
 const roots: string[] = []

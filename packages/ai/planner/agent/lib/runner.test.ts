@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { ToolSet } from 'ai'
 import { recordAuthorApproval, sha256Of } from '@aspiralabs/ai/common/lib/author-approval'
@@ -217,14 +217,16 @@ it('sends research and planning the exact default prompt bytes', async () => {
   const args = await input()
   await runPlan(args)
   const sent = vi.mocked(generateText).mock.calls.map(([call]) => call as { system?: string; prompt?: string })
-  const context = `BUSINESS SPEC (spec.reviewed.md):\n${spec}\n\nREQUIRED GUIDELINES:\nREV-001 Inspect source evidence\n\nREPOSITORY INSTRUCTIONS:\nThe repository has no AGENTS.md or CLAUDE.md at its root.\n\n\nsrc/items.ts:1: existing save`
+  // NOM-79 speed: research gets the text of every required rule (excerpted, the file named); planning only the rules it still checks.
+  const guidelines = (count: number) => `REQUIRED GUIDELINES (excerpts: the text of the ${count} of 1 required rules this phase checks; the full file is ${resolve(args.guidelinesPath)}, open it for the rest and for its routing table):\nRequired rule IDs: REV-001\n\n${count ? 'REV-001 Inspect source evidence' : 'No rule text is needed for this phase.'}`
+  const context = `BUSINESS SPEC (spec.reviewed.md):\n${spec}\n\n${guidelines(1)}\n\nREPOSITORY INSTRUCTIONS:\nThe repository has no AGENTS.md or CLAUDE.md at its root.\n\n\nsrc/items.ts:1: existing save`
   // Planning gets the packet's index in place of the packet: research's facts and touch list carry it.
-  const planningContext = context.replace('src/items.ts:1: existing save', 'SOURCE ALREADY READ (index)')
+  const planningContext = context.replace('src/items.ts:1: existing save', 'SOURCE ALREADY READ (index)').replace(guidelines(1), guidelines(0))
   const research = { facts: ['src/items.ts:1 establishes save'], checks: [{ rule: 'REV-001', evidence: 'src/items.ts:1' }], gaps: [], decisions: [] }
   // KIT-54: both system prompts carry the research rule; planning's prompt names its tools and ends on the submit instruction.
   expect(sent.map((call) => call.system)).toEqual([`${researchSystem}\n\n${RESEARCH_RULE}`, `${system}\n\n${RESEARCH_RULE}`])
   expect(sent[0]!.prompt).toBe(`${context}\n\n${researchInstructions}`)
-  expect(sent[1]!.prompt).toBe(`${planningContext}\n\nRESEARCH:\n${JSON.stringify(research)}\n\n${planningInstructions}\n\n${CLOUD_RESEARCH_TOOLS}\n\nFinish by calling submit_plan with your complete result.`)
+  expect(sent[1]!.prompt).toBe(`${planningContext}\n\nRESEARCH:\n${JSON.stringify(research)}\n\nRULE CHECKS: research's checks cover 1 of the 1 required rules and stand as the plan's; the plan adds a check only where a task changes how a rule applies.\n\n${planningInstructions}\n\n${CLOUD_RESEARCH_TOOLS}\n\nFinish by calling submit_plan with your complete result.`)
 })
 
 it('needs UI kit reads only when the plan writes UI files', async () => {
@@ -286,17 +288,18 @@ it('refuses research\'s first gaps once while it has turns left, telling it to r
   expect({ problem: result.problems.some((problem) => problem.startsWith('Research gap:')), open: result.openGaps }).toEqual({ problem: false, open: ['Research gap: Did not read src/items.ts'] })
 })
 
-it('hands planning the full text of every guideline page research read, once each', async () => {
+it('names the guideline pages research read to planning, without their text (NOM-79 speed)', async () => {
   state.guidelineTool = true
   const { generateText } = await import('ai')
   vi.mocked(generateText).mockClear()
   await runPlan(await input())
   const planning = vi.mocked(generateText).mock.calls.map(([call]) => call as { prompt?: string; tools?: ToolSet }).find((call) => call.tools?.submit_plan)!
-  expect(planning.prompt).toContain('GUIDELINE PAGES READ DURING RESEARCH (full text):\nSOURCE https://www.notion.so/topic\nTEST-001 Write the failing test first.\n\n')
-  expect(planning.prompt!.split('TEST-001 Write the failing test first.')).toHaveLength(2)
+  expect(planning.prompt).toContain('GUIDELINE PAGES READ DURING RESEARCH (by name;')
+  expect(planning.prompt).toContain('\n- https://www.notion.so/topic')
+  expect(planning.prompt).not.toContain('TEST-001 Write the failing test first.')
 })
 
-it('hands planning every page the required guidelines link to, even ones research did not open', async () => {
+it('names every page the required guidelines link to, without reading the ones research did not open (NOM-79 speed)', async () => {
   state.guidelineTool = true
   state.researchSkipsPages = true
   const args = await input()
@@ -305,7 +308,9 @@ it('hands planning every page the required guidelines link to, even ones researc
   vi.mocked(generateText).mockClear()
   await runPlan(args)
   const planning = vi.mocked(generateText).mock.calls.map(([call]) => call as { prompt?: string; tools?: ToolSet }).find((call) => call.tools?.submit_plan)!
-  expect(planning.prompt).toContain('GUIDELINE PAGES READ DURING RESEARCH (full text):\nSOURCE https://www.notion.so/topic\nTEST-001 Write the failing test first.')
+  expect(planning.prompt).toContain('GUIDELINE PAGES THE REQUIRED GUIDELINES LINK TO (by name;')
+  expect(planning.prompt).toContain('- Testing: https://app.notion.com/p/44444444444444444444444444444444')
+  expect(planning.prompt).not.toContain('TEST-001 Write the failing test first.')
 })
 
 it('runs one explorer per area before research, folds their findings in, and gives planning the packet index only', async () => {

@@ -8,6 +8,7 @@ You compose round 1 of the groomer, as a subagent of a Claude Code session inste
 - Facts are recorded in the groom record; search again only for what this round needs, and list the concepts you searched in `searched`.
 - This is the one consolidated round (KIT-48): ask every question the idea needs across every branch now, each with its recommended answer, and close every branch with nothing to decide; a dependent question is asked in this same round, worded on the recommended answer it depends on. The driver refuses a round 1 that leaves a branch neither asked nor closed.
 - Open questions to ask again with their ids: Q2. New questions take ids from Q3 on; a follow-up is Q<n>.<m>. Branch states: problem=visited, who=open, done=closed (nothing to decide).
+- Set `addsScope: true` on a question whose recommended option adds behavior the idea never asked for (a gesture, setting, state or notification beyond it): under --take-recommended or --autonomous it is recorded as a follow-up for the author, never taken.
 - Do not edit, create or delete any file in the repository or in Notion. The only file you write is your output file.
 - Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/groom/round-1.json` with `round` 1, valid against the schema below. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
 
@@ -179,6 +180,9 @@ You compose round 1 of the groomer, as a subagent of a Claude Code session inste
               "twoTicks",
               "twoNewTicks"
             ]
+          },
+          "addsScope": {
+            "type": "boolean"
           }
         },
         "required": [
