@@ -87,3 +87,23 @@ describe('an exploration without touches (NOM-79 speed)', () => {
     expect(tierAfterDraft({ idea }, exploration, `${draft}\n## Blast radius\n- \`a/b.ts\`\n`, own)).toBe(own)
   })
 })
+
+describe('the risk floor in the spec writer (NOM-79 follow-up)', () => {
+  const { touches: _touches, ...without } = exploration
+  const blast = `${draft}\n## Blast radius\n- \`apps/web/components/nav.tsx\`\n`
+  it('reads explore\'s flagged risks as a floor and merges them across areas', () => {
+    expect(exploreSchema.parse({ ...exploration, risks: ['api'] }).risks).toEqual(['api'])
+    expect(() => exploreSchema.parse({ ...exploration, risks: ['payments'] })).toThrow()
+    expect(mergeExplorations([{ ...exploration, risks: ['api'] }, { ...exploration, risks: ['api', 'schema'] }]).risks).toEqual(['api', 'schema'])
+    expect(mergeExplorations([exploration]).risks).toBeUndefined()
+    expect(tierFor({ idea }, { ...exploration, risks: ['api'] }).tier).toBe('m')
+  })
+  it('ignores the idea\'s risk words when explore listed touches, and reads them on the blast-radius fallback', () => {
+    const risky = `${idea}\nAdd a new API endpoint for it.`
+    expect(tierFor({ idea: risky }, exploration).tier).toBe('xs')
+    const sized = tierAfterDraft({ idea: risky }, without, blast, tierFor({ idea: risky }, without))
+    expect(sized.tier).toBe('m')
+    expect(sized.reasons.join('; ')).toMatch(/from idea keywords/)
+    expect(tierAfterDraft({ idea }, without, blast, tierFor({ idea }, without)).tier).toBe('xs')
+  })
+})

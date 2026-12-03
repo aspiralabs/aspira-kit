@@ -86,6 +86,19 @@ TASK: the fixed phase prompt.
       "items": {
         "type": "string"
       }
+    },
+    "risks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "api",
+          "auth",
+          "schema",
+          "migration",
+          "env-config"
+        ]
+      }
     }
   },
   "required": [

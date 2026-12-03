@@ -38,7 +38,7 @@ export async function specWriterHandoff(ticketFolder: string): Promise<SpecWrite
  * else the spec writer's recorded tier; else the tier the spec's blast radius gives.
  */
 export function planTier(spec: string, handoff: SpecWriterHandoff, size?: SizeTier, fullReview = false): Pick<TierDecision, 'tier' | 'reasons'> & { source: 'spec-writer' | 'spec' } {
-  const fromSpec = decideTier({ touches: blastRadiusPaths(spec) }, '', null)
+  const fromSpec = decideTier({ touches: blastRadiusPaths(spec), touchesFrom: 'blast-radius' }, '', null)
   const recorded = handoff.decision
   const floor = recorded ? recorded.floor : fromSpec.floor
   const base = recorded?.tier ?? fromSpec.tier

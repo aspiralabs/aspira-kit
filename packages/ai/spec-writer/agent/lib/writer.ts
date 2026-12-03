@@ -4,7 +4,7 @@ import { SETTLED_DECISIONS_RULE, normalizeQuestion, parseDecisionsList, type Ans
 import { markedDecisions } from '@aspiralabs/ai/common/lib/groom-record'
 import { runPipeline, type Call, type PipelineResult } from '@aspiralabs/ai/spec-reviewer/lib/pipeline'
 import { checkContract } from '@aspiralabs/ai/spec-reviewer/lib/review'
-import { appOf, blastRadiusPaths, citedFiles, criticTier, decideTier, FEATURE_CAP, type SizeTier, type TierDecision } from '@aspiralabs/ai/common/lib/size-tier'
+import { appOf, blastRadiusPaths, citedFiles, criticTier, decideTier, FEATURE_CAP, RISK_KINDS, type SizeTier, type TierDecision } from '@aspiralabs/ai/common/lib/size-tier'
 import { guardFeatures, type MovedFeature } from '@aspiralabs/ai/common/lib/spec'
 
 // Two writer phases (explore, draft), then the unchanged spec-reviewer pipeline on the draft.
@@ -18,6 +18,8 @@ export const exploreSchema = z.object({
   gaps: z.array(z.string()),
   /** The repo-relative files the change will create or modify (NOM-79): what the size tier is read from. Optional so older traces and in-flight runs still parse; the prompt asks for it, and the draft's blast radius covers its absence. */
   touches: z.array(z.string()).optional(),
+  /** Risk areas the change needs even where no touched path shows it yet (a new API route file): each floors the tier at m. */
+  risks: z.array(z.enum(RISK_KINDS)).optional(),
 })
 export type Exploration = z.infer<typeof exploreSchema>
 export const draftSchema = z.object({ spec: z.string().min(1), assumptions: z.array(z.string()) })
@@ -60,6 +62,7 @@ export function mergeExplorations(parts: readonly Exploration[]): Exploration {
     uiEvidence: unique(parts.flatMap((part) => part.uiEvidence)),
     gaps: unique(parts.flatMap((part) => part.gaps)),
     ...(parts.some((part) => part.touches !== undefined) ? { touches: unique(parts.flatMap((part) => part.touches ?? [])) } : {}),
+    ...(parts.some((part) => part.risks !== undefined) ? { risks: unique(parts.flatMap((part) => part.risks ?? [])) } : {}),
   }
 }
 
@@ -74,7 +77,7 @@ An idea groomed before writing carries the author's decisions as a ### Decisions
 
 ${RESEARCH_RULE}`
 
-export const explorePrompt = `Explore the repository for this idea before a spec is drafted. Establish, with file:line evidence: where the idea lands (modules, routes, components, services); the current behavior it changes and how that behavior is produced today; the data models, schemas and state it reads or writes; every consumer and caller of what it changes; sibling features that set the pattern to follow; the auth, permission and tenancy rules that apply; the guideline rules that constrain it; and, for UI ideas, the Aspira UI components that fit (record each catalog read in uiEvidence). Facts are observations, each with its source. Constraints are rules the spec must respect, each with its source. Questions are product choices the idea does not answer, each with concrete options and the evidence that makes it a real choice. Use gaps only for evidence you could not obtain, not for future code that does not exist yet. touches is required: list every repo-relative file the change will create or modify (full paths, as the repository names them), and nothing it only reads; the run sizes the review and the plan from it, and an empty list sends the change down the full path. Batch reads and searches. Return compact facts, not an essay. ${SETTLED_DECISIONS_RULE} An idea's ### Decisions list becomes that section, so none of its items is a question here.`
+export const explorePrompt = `Explore the repository for this idea before a spec is drafted. Establish, with file:line evidence: where the idea lands (modules, routes, components, services); the current behavior it changes and how that behavior is produced today; the data models, schemas and state it reads or writes; every consumer and caller of what it changes; sibling features that set the pattern to follow; the auth, permission and tenancy rules that apply; the guideline rules that constrain it; and, for UI ideas, the Aspira UI components that fit (record each catalog read in uiEvidence). Facts are observations, each with its source. Constraints are rules the spec must respect, each with its source. Questions are product choices the idea does not answer, each with concrete options and the evidence that makes it a real choice. Use gaps only for evidence you could not obtain, not for future code that does not exist yet. touches is required: list every repo-relative file the change will create or modify (full paths, as the repository names them), and nothing it only reads; the run sizes the review and the plan from it, and an empty list sends the change down the full path. risks is optional: set it (api, auth, schema, migration, env-config) only when the change itself needs a new or changed API route, auth rule, schema, migration or env/config value that the touched paths do not already show; never for what the idea says is not needed. Batch reads and searches. Return compact facts, not an essay. ${SETTLED_DECISIONS_RULE} An idea's ### Decisions list becomes that section, so none of its items is a question here.`
 
 const draftInstructions = `Write the complete initial spec for the idea, as markdown in the spec field. Ground it in the exploration: name the real paths, symbols, data and consumers it touches; never invent files or APIs; mark what is new as new. Use these sections in this order: "# <feature title>", ## Intent, ## Approach, ## Constraints, ## Acceptance criteria with ### Features, ## Assumptions, ## Out of scope, ## Blast radius. Features are unchecked "- [ ] F1: ..." items, numbered from F1, each an observable and falsifiable business outcome or constraint, one top-level bullet per feature (detail may go in indented bullets beneath it; never a top-level bullet without an F-number); together they cover every part of the idea, including the relevant permission, failure, empty and edge cases. Do not write a technical Tests checklist; the planner owns it. Assumptions list every product choice the draft makes that the idea did not state and every open question from the exploration, each with the choice taken and the alternatives; reviewers turn the ones that matter into author decisions. Keep the idea's scope; anything beyond it goes to Out of scope. Also return the assumptions as a list in the assumptions field. In ## Blast radius, give each kept path repo-relative in full and list the files you excluded in an "Excluded:" sub-list.`
 
@@ -113,7 +116,7 @@ export type WriteInput = { idea: string; guidelines: string; context: string; ui
 
 /** The tier, its review areas and the risks, for a write run (from the exploration) or a review run (from the spec's blast radius). */
 export function tierFor(input: Pick<WriteInput, 'idea' | 'size' | 'fullReview'>, exploration: Exploration | null, spec?: string): TierDecision {
-  if (spec !== undefined) return decideTier({ touches: blastRadiusPaths(spec) }, spec, input.size ?? null, input.fullReview ?? false)
+  if (spec !== undefined) return decideTier({ touches: blastRadiusPaths(spec), touchesFrom: 'blast-radius' }, spec, input.size ?? null, input.fullReview ?? false)
   return decideTier(exploration, input.idea, input.size ?? null, input.fullReview ?? false)
 }
 
@@ -122,7 +125,7 @@ export function tierAfterDraft(input: Pick<WriteInput, 'idea' | 'size' | 'fullRe
   if (current.signals.filesFrom !== 'none') return current
   const paths = blastRadiusPaths(draft)
   if (!paths.length) return current
-  const decision = decideTier({ ...(exploration ?? {}), touches: paths }, input.idea, input.size ?? null, input.fullReview ?? false)
+  const decision = decideTier({ ...(exploration ?? {}), touches: paths, touchesFrom: 'blast-radius' }, input.idea, input.size ?? null, input.fullReview ?? false)
   return { ...decision, reasons: [`no touches from explore: sized from the draft's blast radius`, ...decision.reasons] }
 }
 

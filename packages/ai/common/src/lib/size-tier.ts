@@ -13,12 +13,17 @@ const rank = (tier: SizeTier): number => SIZE_TIERS.indexOf(tier)
 /** The larger of two tiers. */
 export const maxTier = (a: SizeTier, b: SizeTier): SizeTier => (rank(a) >= rank(b) ? a : b)
 
-/** What the tier is read from: the explore phase's facts (with `path:line` citations) and, when it listed them, the files it will touch. */
-export type TierExploration = { facts?: readonly string[]; constraints?: readonly string[]; touches?: readonly string[] | null } | null | undefined
-
 /** The risk areas that put a change at M or above. */
 export const RISK_KINDS = ['api', 'auth', 'schema', 'migration', 'env-config'] as const
 export type RiskKind = (typeof RISK_KINDS)[number]
+
+/**
+ * What the tier is read from: the explore phase's facts (with `path:line` citations), the files it will
+ * touch, and the risk areas it flagged itself (a new route file that does not exist yet). `touchesFrom`
+ * says where `touches` came from: the explore phase (the default) or a spec's `## Blast radius` (the
+ * fallback when explore listed none, and review mode).
+ */
+export type TierExploration = { facts?: readonly string[]; constraints?: readonly string[]; touches?: readonly string[] | null; risks?: readonly RiskKind[] | null; touchesFrom?: 'explore' | 'blast-radius' } | null | undefined
 
 /** Path patterns per risk area: a touched file matching one makes the change at least M. */
 const RISK_PATHS: Record<RiskKind, RegExp> = {
@@ -29,13 +34,31 @@ const RISK_PATHS: Record<RiskKind, RegExp> = {
   'env-config': /(?:^|\/)\.env(?:\.[^/]*)?$|(?:^|\/)env\.[cm]?[jt]s$|(?:^|\/)(?:next|vite|nuxt|astro|svelte|tailwind|webpack|turbo|vercel|docker-compose)\.config\.[^/]+$|(?:^|\/)(?:vercel|turbo)\.json$|(?:^|\/)Dockerfile$/i,
 }
 
-/** Idea keywords per risk area. Deliberately narrow: "logged-in users" or "the recipes page" are not risk. */
+/**
+ * Idea keywords per risk area. Deliberately narrow: "logged-in users" or "the recipes page" are not risk.
+ * Only a fallback: when explore listed the files it touches, their paths decide (NOM-79: "no flat
+ * saved-recipes list or endpoint exists" floored a nav label to m).
+ */
 const RISK_WORDS: Record<RiskKind, RegExp> = {
   api: /\b(?:api routes?|endpoints?|webhooks?|server actions?|rest api|graphql|trpc)\b/i,
   auth: /\b(?:auth(?:entication|orization)?|oauth|sso|permissions?|rbac|access control|sign[- ]?up flow|passwords?|(?:access|auth|api|session|refresh) tokens?)\b/i,
   schema: /\b(?:prisma|database schema|db schema|new (?:table|column|model)s?|data model|schema change)\b/i,
   migration: /\b(?:migrations?|backfill|migrate)\b/i,
   'env-config': /\b(?:env(?:ironment)? var(?:iable)?s?|\.env|secrets?|feature flags?|config(?:uration)? change)\b/i,
+}
+
+/** A word that negates what follows it in the same clause: "no ... endpoint", "without an API", "doesn't need a migration". */
+const NEGATION = /\b(?:no|not|without|never|nor|none|neither|nothing)\b|n't\b/i
+/** Where a clause ends: sentence punctuation, a comma or dash, or a conjunction that starts a new clause. */
+const CLAUSE_BREAK = /[.;:!?\n]|,\s|\s[-–—]\s|\b(?:but|while|whereas|so|although|though|because|since|instead|however)\b/i
+
+/** The first mention of a risk area's keywords in the text that no earlier word of its clause negates, or null. */
+export function riskWordIn(text: string, kind: RiskKind): string | null {
+  const words = new RegExp(RISK_WORDS[kind].source, 'gi')
+  for (const clause of text.split(new RegExp(CLAUSE_BREAK.source, 'gi'))) {
+    for (const match of clause.matchAll(words)) if (!NEGATION.test(clause.slice(0, match.index))) return match[0]
+  }
+  return null
 }
 
 /** A file that is UI, copy or navigation only: components, pages, styles, messages. */
@@ -61,8 +84,14 @@ export type TierSignals = {
   /** Where `files` came from: the touch list, or nothing known. */
   filesFrom: 'touches' | 'none'
   apps: string[]
-  /** Every risk area a touched path or the idea names, with what named it. */
+  /** Every risk area a touched path, the explore phase or (as a fallback) the idea names, with what named it. */
   risks: { kind: RiskKind; source: string }[]
+  /**
+   * What the risk floor was read from: `paths` when explore listed its touches (touched paths and the
+   * risks explore flagged; the idea's words do not count), `idea` when there was no explore touch list
+   * (the paths known, if any, plus the idea's un-negated keywords).
+   */
+  riskFrom: 'paths' | 'idea'
   /** Every touched file is UI, copy or navigation. */
   uiOnly: boolean
 }
@@ -72,13 +101,17 @@ export function tierSignals(exploration: TierExploration, idea: string): TierSig
   const touches = (exploration?.touches ?? []).map((path) => path.trim().replace(/^\.\//, '').replace(/[:#].*$/, '')).filter(Boolean)
   const files = [...new Set(touches)]
   const filesFrom: TierSignals['filesFrom'] = files.length ? 'touches' : 'none'
+  const riskFrom: TierSignals['riskFrom'] = files.length && (exploration?.touchesFrom ?? 'explore') === 'explore' ? 'paths' : 'idea'
+  const flagged = new Set(exploration?.risks ?? [])
   const risks: TierSignals['risks'] = []
   for (const kind of RISK_KINDS) {
     for (const path of files) if (RISK_PATHS[kind].test(path)) risks.push({ kind, source: path })
-    const word = idea.match(RISK_WORDS[kind])
-    if (word) risks.push({ kind, source: `idea: "${word[0]}"` })
+    if (flagged.has(kind)) risks.push({ kind, source: 'explore: flagged' })
+    if (riskFrom === 'paths') continue
+    const word = riskWordIn(idea, kind)
+    if (word) risks.push({ kind, source: `idea: "${word}"` })
   }
-  return { files, filesFrom, apps: [...new Set(files.map(appOf))].sort(), risks, uiOnly: files.length > 0 && files.every((path) => UI_ONLY.test(path)) }
+  return { files, filesFrom, apps: [...new Set(files.map(appOf))].sort(), risks, riskFrom, uiOnly: files.length > 0 && files.every((path) => UI_ONLY.test(path)) }
 }
 
 /** The tier, how it was reached and why: what the run state, run-analysis.md and the Build Summary show. */
@@ -108,6 +141,12 @@ function computedTier(signals: TierSignals): { tier: SizeTier; reason: string } 
   return { tier: 'l', reason: `${files} files in ${apps} apps` }
 }
 
+/** Which source decided the risk floor, for the reason line. */
+function riskSourceText(signals: TierSignals): string {
+  const sources = new Set(signals.risks.map((risk) => (risk.source.startsWith('idea:') ? 'idea keywords (no explore touch list)' : risk.source === 'explore: flagged' ? 'explore\'s flagged risks' : 'touched paths')))
+  return [...sources].join(' and ')
+}
+
 /**
  * The tier with its reasons. `override` (--size) wins over the signals, except that a change touching
  * an API route, auth, a schema, a migration or env/config never goes below m. `fullReview`
@@ -118,7 +157,11 @@ export function decideTier(exploration: TierExploration, idea: string, override?
   const computed = computedTier(signals)
   const reasons = [computed.reason]
   const floor: SizeTier | null = signals.risks.length ? 'm' : null
-  if (floor) reasons.push(`risk (${[...new Set(signals.risks.map((risk) => risk.kind))].join(', ')}): at least m`)
+  if (floor) reasons.push(`risk (${[...new Set(signals.risks.map((risk) => risk.kind))].join(', ')}) from ${riskSourceText(signals)}: at least m`)
+  else if (signals.riskFrom === 'paths') {
+    const mentioned = RISK_KINDS.map((kind) => idea.match(RISK_WORDS[kind])?.[0]).filter(Boolean)
+    if (mentioned.length) reasons.push(`no risk in the touched paths; the idea's "${mentioned.join('", "')}" is not read when explore lists touches`)
+  }
   let tier = computed.tier
   if (override) {
     tier = override
