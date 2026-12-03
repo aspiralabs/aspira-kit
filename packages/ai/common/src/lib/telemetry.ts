@@ -67,6 +67,8 @@ export type SpanAttributes = {
   'aspira.orchestration.duration_ms'?: number
   /** NOM-79: the size tier the run's spec writer computed (or --size set). */
   'aspira.size_tier'?: (typeof SIZE_TIER_VALUES)[number]
+  /** KIT-93: the span's own reported total was the sum of its children's, so it is not counted again; its children carry the tokens. */
+  'aspira.double_counted'?: boolean
 }
 
 /**
@@ -277,6 +279,7 @@ function extraAttributes(extra: SpanAttributes | undefined): OtlpAttribute[] {
   const scope = extra['aspira.usage_scope'] === undefined ? null : inSet(USAGE_SCOPE_VALUES, extra['aspira.usage_scope'])
   if (scope !== null) out.push(str('aspira.usage_scope', scope))
   if (measured(extra['aspira.orchestration.duration_ms'])) out.push(int('aspira.orchestration.duration_ms', extra['aspira.orchestration.duration_ms']))
+  if (extra['aspira.double_counted'] === true) out.push(bool('aspira.double_counted', true))
   const tier = extra['aspira.size_tier'] === undefined ? null : inSet(SIZE_TIER_VALUES, extra['aspira.size_tier'])
   if (tier !== null) out.push(str('aspira.size_tier', tier))
   return out

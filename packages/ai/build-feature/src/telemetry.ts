@@ -51,7 +51,8 @@ function selfUsage(usage: Usage): SpanUsage {
     model: usage?.model ?? null,
     inputTokens: usage?.inputTokens ?? null,
     outputTokens: usage?.outputTokens ?? null,
-    totalTokens: usage?.tokens ?? null,
+    // KIT-93: a total that is its subagents' sum is theirs; the span's children carry it, so it is not counted twice.
+    totalTokens: usage?.doubleCounted === true ? null : (usage?.tokens ?? null),
     cacheRead: null,
     cacheWrite: null,
     toolCalls: usage?.toolUses ?? null,
@@ -65,6 +66,7 @@ function usageAttributes(usage: Usage): SpanAttributes {
     ...(usage?.gap === undefined ? {} : { 'aspira.gap': usage.gap }),
     ...(usage?.wallMs === null || usage?.wallMs === undefined ? {} : { 'aspira.reported_wall_ms': usage.wallMs }),
     ...(usage?.toolUses === null || usage?.toolUses === undefined ? {} : { 'aspira.tool_count_basis': 'agent tool uses' as const }),
+    ...(usage?.doubleCounted === true ? { 'aspira.double_counted': true } : {}),
   }
 }
 

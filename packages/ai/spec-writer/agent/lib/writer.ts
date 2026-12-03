@@ -29,6 +29,29 @@ export type Draft = z.infer<typeof draftSchema>
 
 export const uiPattern = /\b(?:UI|screen|page|card|button|mobile|component|navigation)\b/i
 
+/** A path that may hold UI code (KIT-95): wider than the planner's touchesUi, so a UI change is never read as one without UI. */
+export const uiPathPattern = /\.(?:tsx|jsx|css|scss|sass|less|vue|svelte|html)$|(?:^|\/)(?:components|ui|views?|screens?|pages?)\//i
+
+/** Whether the review needs the Aspira UI catalog evidence (the ui seat and its list_components read), and why. */
+export type UiApplicability = { required: boolean; reason: string }
+
+/**
+ * KIT-95: whether the UI-evidence check applies. It applies as before (the run's uiRequired, or a draft
+ * whose text reads as UI) unless the run only inferred UI from keywords and the paths say otherwise:
+ * the touched paths (explore's touches, else the draft's blast radius) are known, and neither they nor
+ * the draft's `## Blast radius` name a UI file. Then the check is recorded as not applicable instead of
+ * failing a CLI-only spec on a catalog read it has no use for. A touched UI path always keeps it.
+ */
+export function uiApplicability(input: Pick<WriteInput, 'uiRequired' | 'uiInferred'>, tier: TierDecision, spec: string): UiApplicability {
+  const paths = [...new Set([...(tier.signals.filesFrom === 'touches' ? tier.signals.files : []), ...blastRadiusPaths(spec)])]
+  const uiPaths = paths.filter((path) => uiPathPattern.test(path))
+  const wanted = input.uiRequired || uiPattern.test(spec)
+  if (uiPaths.length) return { required: wanted, reason: `UI files touched: ${uiPaths.join(', ')}` }
+  if (!wanted) return { required: false, reason: 'not applicable: the idea and the spec propose no UI' }
+  if (input.uiInferred === true && paths.length) return { required: false, reason: `not applicable: no UI file in the touched paths (${paths.join(', ')}) and the spec proposes no UI` }
+  return { required: true, reason: input.uiInferred === true ? 'the idea or spec reads as UI and no touched paths are known' : 'UI review was requested' }
+}
+
 /** The most explorers one idea gets (KIT-48): one per area the idea names, in parallel. */
 export const MAX_EXPLORE_AREAS = 4
 
@@ -110,7 +133,7 @@ export function draftPrompt(idea: string, lean = false): string {
  * the author's answers, instead of exploring and drafting; the one spec step reruns this way from
  * In Review: Spec.
  */
-export type WriteInput = { idea: string; guidelines: string; context: string; uiRequired: boolean; answers?: Answer[]; spec?: string; /** The areas explored in parallel (KIT-48); empty or absent: one explorer. */ areas?: string[]; /** KIT-70: called once after explore with the exploration; returns the codebase map brief text, or empty when the map is not used. */ mapBrief?: (exploration: Exploration) => Promise<string>
+export type WriteInput = { idea: string; guidelines: string; context: string; uiRequired: boolean; /** KIT-95: uiRequired was read from the idea's or spec's words, not asked for; touched paths with no UI file then make the UI check not applicable. */ uiInferred?: boolean; answers?: Answer[]; spec?: string; /** The areas explored in parallel (KIT-48); empty or absent: one explorer. */ areas?: string[]; /** KIT-70: called once after explore with the exploration; returns the codebase map brief text, or empty when the map is not used. */ mapBrief?: (exploration: Exploration) => Promise<string>
   /** --size (NOM-79): the tier the human set; never below m on a risky change. */ size?: SizeTier
   /** --full-review (NOM-79): the full review path whatever the tier. */ fullReview?: boolean
   /**
@@ -209,10 +232,11 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
   if (input.spec !== undefined) {
     // Review mode: the one specialist review round on the answered spec, nothing written anew.
     const sizeTier = tierFor(input, null, input.spec)
-    const review = await runPipeline({ spec: input.spec, guidelines: input.guidelines, context: input.context, uiRequired: input.uiRequired || uiPattern.test(input.spec), tier: sizeTier.tier, risks: [...new Set(sizeTier.signals.risks.map((risk) => risk.kind))], idea: input.idea, ...withCompact(compactFor(input, null, sizeTier, input.spec)), ...(input.answers === undefined ? {} : { answers: input.answers }) }, call, options)
+    const ui = uiApplicability(input, sizeTier, input.spec)
+    const review = await runPipeline({ spec: input.spec, guidelines: input.guidelines, context: input.context, uiRequired: ui.required, tier: sizeTier.tier, risks: [...new Set(sizeTier.signals.risks.map((risk) => risk.kind))], idea: input.idea, ...withCompact(compactFor(input, null, sizeTier, input.spec)), ...(input.answers === undefined ? {} : { answers: input.answers }) }, call, options)
     const problems = [...review.problems, ...(options.signal?.aborted ? ['Review cancelled'] : [])]
     const guarded = review.candidate === null ? { spec: null, moved: [] as MovedFeature[] } : guardScope(review.candidate, sizeTier.tier, input.idea, review.unlinkedFeatures)
-    return { mode: 'review' as const, status: options.signal?.aborted ? ('incomplete' as const) : review.status, problems, authorDecisions: review.authorDecisions, followUps: review.followUps, exploration: null, draft: null, draftContract: [], review, spec: guarded.spec, phases: review.phases, writeMs: Date.now() - started, sizeTier, movedFeatures: guarded.moved }
+    return { mode: 'review' as const, status: options.signal?.aborted ? ('incomplete' as const) : review.status, problems, authorDecisions: review.authorDecisions, followUps: review.followUps, exploration: null, draft: null, draftContract: [], review, spec: guarded.spec, phases: review.phases, writeMs: Date.now() - started, sizeTier, movedFeatures: guarded.moved, ui }
   }
   const lean = input.compact?.lean === true
   // --local (NOM-79 round 2): no provenance header and no unused glossary entries in the prompts; the run itself keeps the full texts.
@@ -265,7 +289,9 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
   const draft = drafted && draftGuard && { ...drafted, spec: draftGuard.spec }
   const draftContract = draft ? checkContract(draft.spec) : []
   let review: PipelineResult | null = null
+  let ui: UiApplicability | null = null
   if (draft && !options.signal?.aborted) {
+    ui = uiApplicability(input, sizeTier, draft.spec)
     const context = `${input.context}\n\nWRITER EXPLORATION (gathered while drafting; verify before relying on it):\n${evidence}${briefPart}`
     // With the compact packet the exploration's facts are in the packet; the rest of it rides on the context.
     const rest = exploration ? JSON.stringify({ constraints: exploration.constraints, questions: exploration.questions, uiEvidence: exploration.uiEvidence, gaps: exploration.gaps, touches: exploration.touches ?? [] }) : evidence
@@ -273,7 +299,7 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
     const compactInput = compact && { ...compact, readContext: `${compact.readContext}\n\nWRITER EXPLORATION (beyond the facts in the compact packet; verify before relying on it):\n${rest}${briefPart}`, indexContext: `${compact.indexContext}\n\nWRITER EXPLORATION (beyond the facts in the compact packet; verify before relying on it):\n${rest}${briefPart}` }
     // The reviewer's synthesis prompt carries no repository context, so the brief is appended to it here (the library stays untouched).
     const reviewCall: Call = briefPart === '' ? call : (request) => call(request.phase === 'synthesis' ? { ...request, prompt: `${request.prompt}${briefPart}` } : request)
-    review = await runPipeline({ spec: draft.spec, guidelines: input.guidelines, context, uiRequired: input.uiRequired || uiPattern.test(draft.spec), tier: sizeTier.tier, risks: [...new Set(sizeTier.signals.risks.map((risk) => risk.kind))], idea: input.idea, ...withCompact(compactInput), ...(input.answers === undefined ? {} : { answers: input.answers }) }, reviewCall, options)
+    review = await runPipeline({ spec: draft.spec, guidelines: input.guidelines, context, uiRequired: ui.required, tier: sizeTier.tier, risks: [...new Set(sizeTier.signals.risks.map((risk) => risk.kind))], idea: input.idea, ...withCompact(compactInput), ...(input.answers === undefined ? {} : { answers: input.answers }) }, reviewCall, options)
   }
   if (!draft) problems.push('No draft was written, so the review did not run')
   if (options.signal?.aborted && !review) problems.push('Writing cancelled')
@@ -284,7 +310,7 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
     mode: 'write' as const,
     status, problems: allProblems, authorDecisions: review?.authorDecisions ?? [], followUps: review?.followUps ?? [], exploration, draft, draftContract, review,
     spec: finalGuard?.spec ?? null, phases: [...phases, ...(review?.phases ?? [])], writeMs: Date.now() - started,
-    sizeTier, movedFeatures: [...(draftGuard?.moved ?? []), ...(finalGuard?.moved ?? [])],
+    sizeTier, movedFeatures: [...(draftGuard?.moved ?? []), ...(finalGuard?.moved ?? [])], ui,
   }
 }
 export type WriteResult = Awaited<ReturnType<typeof writePipeline>>

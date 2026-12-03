@@ -72,6 +72,7 @@ import { analyzedApps, analyzerReady, commandApp, readImplementorApps, readImple
 import { RELEASE_SKIPPED, releaseRowPhase, step10Phase } from '#build-feature/step10.ts'
 import { baseBranchOf, step8Phase } from '#build-feature/step8.ts'
 import { renderBuildSummary } from '#build-feature/summary.ts'
+import { mergeSideUsage, sideUsageFile, USAGE_COPY_RULE } from '#build-feature/usage-side.ts'
 import { shown, system } from '#build-feature/system.ts'
 import { runSpans } from '#build-feature/telemetry.ts'
 import { readSizeTier, sizeFacts } from '#build-feature/size-tier.ts'
@@ -237,13 +238,25 @@ async function reserveNewRunId(folder: string, state: RunState, now: string): Pr
   }
 }
 
+/** The launcher the orchestrating session runs to record an Agent notification's numbers (KIT-93). */
+export const USAGE_LAUNCHER = '~/.claude/skills/aspira-build-feature/scripts/build-feature.sh usage'
+
+/**
+ * Where the session records the Agent tool's numbers for a step or fix subagent (KIT-93): the side file of
+ * this stage's nonce, and the command that writes it, with the notification's <usage> values to fill in.
+ */
+function agentUsageOf(ctx: Ctx, nonce: string): { file: string; command: string } {
+  const file = sideUsageFile(ctx.dir, nonce)
+  return { file, command: `${USAGE_LAUNCHER} --file ${file} --run ${ctx.runId} --nonce ${nonce} --tokens <total_tokens> --tool-uses <tool_uses> --duration-ms <duration_ms>` }
+}
+
 /** A stage that needs an answer: a fresh nonce (or the one the caller minted), an output file, and the pending record. */
 function pend(ctx: Ctx, state: RunState, kind: StageKind, body: (output: string) => Record<string, unknown>, options: { phase?: string; data?: Record<string, unknown>; startedAt?: string; nonce?: string } = {}): Out {
   const nonce = options.nonce ?? randomUUID()
   // The session writes the answer here; the directory exists before the stage is printed (KIT-49: a worktree stage's did not).
   mkdirSync(join(ctx.dir, 'stages'), { recursive: true })
   const output = join(ctx.dir, 'stages', `${kind}-${nonce}.json`)
-  const stage: Stage = { stage: kind, runId: ctx.runId, nonce, output, ...body(output) }
+  const stage: Stage = { stage: kind, runId: ctx.runId, nonce, output, ...body(output), ...(kind === 'step' || kind === 'fix' ? { agentUsage: agentUsageOf(ctx, nonce) } : {}) }
   checkNotion(stage)
   const pending: Pending = { kind, nonce, output, stage, startedAt: options.startedAt ?? ctx.input.now, ...(options.phase === undefined ? {} : { phase: options.phase }), ...(options.data === undefined ? {} : { data: options.data }) }
   return { state: { ...state, pending }, stage }
@@ -292,7 +305,9 @@ async function readAspira(repo: string): Promise<{ ok: true; aspira: Aspira } | 
 // build-summary.md behind.
 // ---------------------------------------------------------------------------------------------
 
-async function writeSummary(ctx: Ctx, state: RunState): Promise<void> {
+async function writeSummary(ctx: Ctx, stored: RunState): Promise<void> {
+  // KIT-93: the Agent tool's numbers that arrived after a step's report was read, from the side files.
+  const state = await mergeSideUsage(stored, ctx.dir)
   const ticket = state.card ?? { id: ctx.input.id, title: '', url: '' }
   const plan = await readFile(join(ctx.folder, 'plan.review/trace/plan.json'), 'utf8')
     .then((text) => JSON.parse(text) as unknown)
@@ -357,7 +372,8 @@ async function writeRunTelemetry(ctx: Ctx, state: RunState, runId: string, end: 
   if (run === undefined || run.telemetry !== undefined) return { state, result: null }
   let result: WriteResult
   try {
-    const tree = runSpans(state, runId, end, word)
+    // KIT-93: late Agent usage from the side files, merged into this run's steps only.
+    const tree = runSpans(await mergeSideUsage(state, ctx.dir), runId, end, word)
     result = await writeTelemetry(ctx.folder, runId, encodeTrace(tree.root, { kitVersion: await driverVersion(), ticketId: ctx.input.id, runId, mode: run.mode }))
   } catch {
     result = { ok: false, reason: 'the telemetry file could not be built' }
@@ -1068,6 +1084,8 @@ async function printStep(ctx: Ctx, started: RunState, step: StepName, routed: st
     '```',
     '',
     `status: ${STATUS_WORDS[step]}. usage: the tokens, wall time, tool uses and model the Agent tool reported for this subagent (null for each it did not report), and in subagents one entry per subagent this step launched, with the wall clock before and after each Agent call and what the Agent tool reported for it. Use null for usage when nothing was reported.`,
+    '',
+    `${USAGE_COPY_RULE}`,
     '',
   ]
   await writeFile(prompt, lines.join('\n'))

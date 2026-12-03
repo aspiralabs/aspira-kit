@@ -6,7 +6,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { compareIds, decisionSchema, takenDecision, type DecisionRecord } from '@aspiralabs/ai/common/lib/decisions'
+import { compareIds, decisionSchema, resolveOption, takenDecision, type DecisionRecord } from '@aspiralabs/ai/common/lib/decisions'
 import { groomDecisionSchema } from '@aspiralabs/ai/common/lib/groom-record'
 import { STEPS } from '#build-feature/route.ts'
 import type { QueuedAsk, RunState, TakenKey } from '#build-feature/run-state.ts'
@@ -58,7 +58,9 @@ const recordItem: Source['item'] = (raw) => {
   if (!decision.success) return { kind: 'ask', ...quote(raw, issues(decision.error)) }
   if (!meta.success) return { kind: 'ask', ...quote(raw, issues(meta.error)) }
   if (meta.data.decidedBy !== 'agent') return { kind: 'skip' }
-  return { kind: 'taken', decision: { ...decision.data, ...meta.data } }
+  // KIT-98: the answer, like recommended, as the exact text of the option it names.
+  const answer = meta.data.answer === null ? null : (decision.data.options[resolveOption(decision.data.options, meta.data.answer)] ?? meta.data.answer)
+  return { kind: 'taken', decision: { ...decision.data, ...meta.data, answer } }
 }
 
 /** Per step: where its taken decisions are read (F11). */

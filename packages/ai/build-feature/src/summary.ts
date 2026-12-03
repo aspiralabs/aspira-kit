@@ -239,7 +239,8 @@ function costLines(steps: readonly StepRecord[]): string[] {
   for (const step of orderedSteps(steps)) {
     if (step.usage === null || step.usage.tokens === null) {
       missing.push(step.step)
-      lines.push(`- ${step.step} (${step.runId}): not reported`)
+      // KIT-93: a figure that was an earlier run's, or longer than the step itself, is named as kept out.
+      lines.push(`- ${step.step} (${step.runId}): not reported${step.usage?.gap === 'stale' ? ' (the reported figure was not this run\'s, so it is left out)' : ''}`)
       continue
     }
     const model = modelOf(step.step)
@@ -248,7 +249,7 @@ function costLines(steps: readonly StepRecord[]): string[] {
     totalTokens += tokens
     totalCost += cost
     const wall = step.usage.wallMs === null ? 'wall time not reported' : fmtWall(step.usage.wallMs)
-    lines.push(`- ${step.step} (${step.runId}): ${tokens.toLocaleString('en-US')} tokens, ${wall}${model === undefined ? '' : ` (${model})`}, ~$${cost.toFixed(2)}`)
+    lines.push(`- ${step.step} (${step.runId}): ${tokens.toLocaleString('en-US')} tokens, ${wall}${model === undefined ? '' : ` (${model})`}, ~$${cost.toFixed(2)}${step.usage.doubleCounted === true ? ' (flagged: equal to the sum of its subagents, so likely double-counted; the telemetry counts the subagents once)' : ''}`)
   }
   const partial = missing.length > 0 ? ` (partial, excludes ${missing.join(', ')})` : ''
   lines.push('', `Total: ${totalTokens.toLocaleString('en-US')} tokens${partial}; ~$${totalCost.toFixed(2)} — an estimate of session usage at list prices.`)

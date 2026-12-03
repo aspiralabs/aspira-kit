@@ -23,6 +23,7 @@ import { gatePhase, gateStage } from '#build-feature/gate.ts'
 import { stepCommand } from '#build-feature/route.ts'
 import type { Failure, Pending, RunState } from '#build-feature/run-state.ts'
 import { readStepUsage } from '#build-feature/step-results.ts'
+import { USAGE_COPY_RULE } from '#build-feature/usage-side.ts'
 import { baseBranchOf, featureBranch, isExcludedPath, pullRequestOf, pushGuarded, rewritePrBody } from '#build-feature/step8.ts'
 import { GH_ARGS, GIT_ARGS, parseStatus, shown, system, type System, type SystemOptions } from '#build-feature/system.ts'
 
@@ -204,6 +205,7 @@ export function fixStage(context: PhaseContext, state: RunState, n: number, test
         fixScope(files, tests),
         `Read the ticket's decisions first (the ## Decisions section of ${decisions}). When the fix a finding asks for would contradict one of them, do not make it: list it under "conflicts" instead.${answered.length === 0 ? '' : ' "answered" holds the human\'s answers to earlier conflicts: follow them.'}`,
         'Write {"nonce", "decisions": [<each decision you took, as {question, options, recommended, reasoning, whyYours}>], "conflicts": [<each finding you left unfixed because it contradicts a decision, as {finding, decision, why}>], "usage": {"tokens", "wallMs", "model", "toolUses", "startedAt", "endedAt", "subagents": [<one entry per subagent you launched: {label, startedAt, endedAt, totalTokens, toolUses, wallMs, model}, with the wall clock before and after each Agent call>]}} to the output file, with null (or no field) for each number the Agent tool did not report.',
+        USAGE_COPY_RULE,
       ].join(' '),
     },
     data: { part: 'fix', review: n },

@@ -52,6 +52,49 @@ describe('T26 F22: the project gate after a complete build', () => {
   }, SLOW)
 })
 
+// KIT-97: NOM-11's implementor sandbox could not run `pnpm typecheck` (contentlayer2 build needs unist-util-visit,
+// missing from node_modules); the rest of the gate was green, yet the run stopped as if the code had failed.
+describe('KIT-97: a gate command that cannot run in this environment is recorded as not run', () => {
+  const AGENTS = '# Project\n\nBefore every pull request, run `pnpm check` and `pnpm typecheck`.\n'
+  const MISSING = "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'unist-util-visit' imported from node_modules/contentlayer2/dist/index.js"
+  async function built() {
+    const h = await project({ status: 'Ready: Plan', files: { 'AGENTS.md': AGENTS } })
+    const implementor = await h.advance({}, await h.start())
+    await h.report(implementor.stage!, 'complete')
+    return { h, next: await h.advance() }
+  }
+
+  it('records a missing optional dependency as not run, goes on to static analysis, and names the check to repeat in a complete checkout', async () => {
+    const { h, next } = await built()
+    expect(String(next.stage?.instructions)).toContain('"notRun"')
+    await h.answer(next.stage!, { results: [{ command: 'pnpm check', exitCode: 0, output: 'ok' }, { command: 'pnpm typecheck', exitCode: 1, output: MISSING, notRun: 'contentlayer2 build needs unist-util-visit, which is missing from node_modules' }] })
+    const after = await h.advance()
+    await h.stop()
+    const summary = await h.summary()
+    expect({
+      next: commandOf(after),
+      notRun: summary.includes('- `pnpm typecheck`: not run (contentlayer2 build needs unist-util-visit, which is missing from node_modules); repeat in a complete checkout'),
+      repeat: summary.includes('`pnpm typecheck` could not run in this environment (not run); repeat it in a complete checkout'),
+      passed: summary.includes('- `pnpm check`: exit 0'),
+    }).toEqual({ next: '/aspira-code-analyzer KIT-11 --app .', notRun: true, repeat: true, passed: true })
+  }, SLOW)
+
+  it('still stops on a genuine failure, even one the session marked not run without the environment\'s evidence', async () => {
+    const { h, next } = await built()
+    await h.answer(next.stage!, { results: [{ command: 'pnpm check', exitCode: 0, output: 'ok' }, { command: 'pnpm typecheck', exitCode: 1, output: 'src/feature.ts(1,1): error TS2322: GENUINE-FAILURE', notRun: 'it failed here' }] })
+    const end = await h.advance()
+    const summary = await h.summary()
+    expect({ end: end.stage?.stage, tail: summary.includes('GENUINE-FAILURE'), stopped: summary.includes('the project gate failed: `pnpm typecheck` exited 1') }).toEqual({ end: 'end', tail: true, stopped: true })
+  }, SLOW)
+
+  it('stops when no gate command could run at all: nothing was checked', async () => {
+    const { h, next } = await built()
+    await h.answer(next.stage!, { results: ['pnpm check', 'pnpm typecheck'].map((command) => ({ command, exitCode: 1, output: MISSING, notRun: 'unist-util-visit is missing from node_modules' })) })
+    const end = await h.advance()
+    expect({ end: end.stage?.stage, stopped: (await h.summary()).includes('the project gate could not run here') }).toEqual({ end: 'end', stopped: true })
+  }, SLOW)
+})
+
 describe('AVA3.1: the project gate runs without credentials, and in cloud mode not on changed scripts unseen', () => {
   const CREDENTIALS = ['NOTION_TOKEN', 'NOTION_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN', 'AI_GATEWAY_API_KEY', 'NPM_TOKEN', 'NODE_AUTH_TOKEN']
   const BASE_SCRIPTS = JSON.stringify({ name: 'fixture', scripts: { check: 'tsc --noEmit', test: 'vitest run' } }, null, 2)

@@ -158,8 +158,15 @@ cmd_local() {
   agent_line >&2
   (cd "$AGENT" && exec node "${NODE_ARGS[@]}" "$AGENT/scripts/local.ts" "$id" --repo "$repo" "$@")
 }
+# KIT-93: record an Agent notification's <usage> numbers for a step or fix subagent in the stage's side file.
+cmd_usage() {
+  resolve_agent
+  node_args
+  (cd "$AGENT" && exec node "${NODE_ARGS[@]}" "$AGENT/scripts/usage.ts" "$@")
+}
 case ${1:-} in
   local) shift; cmd_local "$@" ;;
+  usage) shift; cmd_usage "$@" ;;
   start|status|wait|watch) die "/aspira-build-feature has no $1: the run is always this session. Use local <ID> (steps in this session) or local <ID> --cloud (each step's cloud agent)." ;;
   *) usage ;;
 esac

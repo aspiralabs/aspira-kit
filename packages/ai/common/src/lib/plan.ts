@@ -76,6 +76,24 @@ export function applyPlanPatch(plan: Plan, patch: PlanPatch): Plan {
   })
 }
 
+/** The body the board gives a new ticket's Plan page before any plan exists (KIT-96). */
+export const PLAN_PLACEHOLDER = 'No plan yet. The implementation plan (tasks plus unit and integration test checklists) goes here once the spec is approved.'
+
+const placeholderText = (text: string) => text.replace(/[*_`>]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
+
+/**
+ * Whether a pulled Plan page holds no plan (KIT-96): empty or whitespace, or only the board's placeholder,
+ * with or without a `# Plan` title and markdown emphasis. Anything else (a plan, a person's notes) is real content.
+ */
+export function isPlanPlaceholder(markdown: string): boolean {
+  const body = markdown.replace(/^\uFEFF/, '').replace(/^\s*#{1,6}[ \t]+Plan[ \t]*$/im, '')
+  const text = placeholderText(body)
+  return text === '' || text === placeholderText(PLAN_PLACEHOLDER)
+}
+
+/** The writeArtifacts placeholders of a plan export (KIT-96): a pulled Plan page that holds no plan never blocks the planner's export. */
+export const PLAN_EXPORT_PLACEHOLDERS: Record<string, (text: string) => boolean> = { 'plan.reviewed.md': isPlanPlaceholder }
+
 /** True when a plan writes UI code, which needs the Aspira UI kit's component docs. */
 export function touchesUi(plan: { tasks: { changes: { path: string }[] }[] }): boolean {
   return plan.tasks.some((task) => task.changes.some((change) => /\.(?:tsx|jsx|css|scss)$/.test(change.path) || /(?:^|\/)components\//.test(change.path)))

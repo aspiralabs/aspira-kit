@@ -5,8 +5,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { addsScope, applyAnswersById, classifyRenderings, FOLLOW_UP_CHOICES, normalizeQuestion, parseGroomPage, renderGroomPage, reviseAnswers, takenDecision, type Answer } from '@aspiralabs/ai/common/lib/decisions'
-import { GROOMER_MARKER_PREFIX, groomRecordSchema, readGroomRecord, rebuildGroomRecord, validateIdeaSummary, writeGroomRecord, type GroomDecision, type GroomRecord, type GroomRunStatus } from '@aspiralabs/ai/common/lib/groom-record'
+import { addsScope, applyAnswersById, classifyRenderings, FOLLOW_UP_CHOICES, normalizeQuestion, parseGroomPage, renderGroomPage, resolveOption, reviseAnswers, takenDecision, type Answer } from '@aspiralabs/ai/common/lib/decisions'
+import { GROOMER_MARKER_PREFIX, groomRecordSchema, IDEA_SUMMARY_HEADINGS, readGroomRecord, rebuildGroomRecord, validateIdeaSummary, writeGroomRecord, type GroomDecision, type GroomRecord, type GroomRunStatus } from '@aspiralabs/ai/common/lib/groom-record'
 import { allowedPath } from '@aspiralabs/ai/common/lib/repository'
 import { type ReasonCode } from '@aspiralabs/ai/common/lib/run-status'
 import type { SessionModel } from '@aspiralabs/ai/common/lib/session-model'
@@ -106,7 +106,8 @@ export function validateAnswers(file: string, value: unknown, record: Pick<Groom
     }
     const decision = record.decisions.find((candidate) => candidate.id === entry.id)
     if (decision === undefined || decision.decidedBy !== 'open') throw new Error(`${file}: ${entry.id} is not an open question of this round`)
-    const option = decision.options.find((candidate) => normalizeQuestion(candidate) === normalizeQuestion(entry.answer))
+    // KIT-98: an answer names its option by its words, its number or its letter; one that could be two options is refused.
+    const option = decision.options[resolveOption(decision.options, entry.answer)]
     if (option === undefined) throw new Error(`${file}: ${entry.id}: "${entry.answer}" is not one of its options (${decision.options.join('; ')})`)
     answers.push({ id: decision.id, question: decision.question, answer: option })
   }
@@ -120,9 +121,13 @@ export function validateAnswers(file: string, value: unknown, record: Pick<Groom
   return { answers, control }
 }
 
-/** The Idea summary's own shape check before validateIdeaSummary: no heading but the two it holds. */
-function summaryHeadingProblem(summary: string): string | null {
-  for (const line of summary.split('\n')) if (/^#{1,6} /.test(line) && line.trim() !== '### Decisions' && line.trim() !== '### Terms') return `unexpected heading "${line.trim()}"; the summary holds only the marker paragraph, ### Decisions and ### Terms`
+/**
+ * The Idea summary's own shape check before validateIdeaSummary: no heading but the ones it holds,
+ * read from the one list validateIdeaSummary reads (KIT-94), so `### Follow-ups` is never refused here.
+ */
+export function summaryHeadingProblem(summary: string): string | null {
+  const allowed: readonly string[] = IDEA_SUMMARY_HEADINGS
+  for (const line of summary.split('\n')) if (/^#{1,6} /.test(line) && !allowed.includes(line.trim())) return `unexpected heading "${line.trim()}"; the summary holds only the marker paragraph, ${IDEA_SUMMARY_HEADINGS.join(', ')}`
   return null
 }
 
