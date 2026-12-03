@@ -64,6 +64,25 @@ export function citedPath(citation: string, files: Map<string, string>): string 
 }
 
 /**
+ * A correction pass's patch merged into the plan, with one mechanical link filled (NOM-79 round 2,
+ * candidate-3): a case the patch adds or changes that no tests task lists, whose file exactly one
+ * tests task writes (a create or modify change of its path), is added to that task's testIds. Without
+ * a writing task the case fails validation whatever else holds, so the link can only remove errors;
+ * featureIds and dependencies are left to the patch and validatePlan still checks them.
+ */
+export function applyRepairPatch(plan: Plan, patch: PlanPatch): Plan {
+  const merged = applyPlanPatch(plan, patch)
+  const patched = new Set(patch.tests.map((test) => test.id))
+  const tasks = merged.tasks.map((task) => ({ ...task, testIds: [...task.testIds] }))
+  for (const test of merged.tests) {
+    if (!patched.has(test.id) || tasks.some((task) => task.kind === 'tests' && task.testIds.includes(test.id))) continue
+    const writers = tasks.filter((task) => task.kind === 'tests' && task.changes.some((change) => change.path === test.path && change.operation !== 'delete'))
+    if (writers.length === 1) writers[0]!.testIds.push(test.id)
+  }
+  return planSchema.parse({ ...merged, tasks })
+}
+
+/**
  * The XS planner's output (NOM-79): a flat list of the files to change and the tests to write, plus the
  * verification commands. Code turns it into a valid Plan (litePlanToPlan): one tests task, one
  * implementation task, one verification task, so no ordering or dependency graph is left to a model.

@@ -16,7 +16,7 @@ import { type RunStatus } from '@aspiralabs/ai/common/lib/run-status'
 import { checkBusinessSpec } from '@aspiralabs/ai/common/lib/spec'
 import { pageIdFrom } from '@aspiralabs/ai/common/lib/knowledge'
 import type { Answer, DecisionRecord } from '@aspiralabs/ai/common/lib/decisions'
-import { applyPlanPatch, litePlanSchema, litePlanToPlan, mergeDecisions, planPatchSchema, planSchema, readAnswers, renderChecks, renderDecisionsFile, renderPlan, exploreSchema, researchSchema, touchesUi, validatePlan, type Exploration, type Plan, type Research, type Touch } from './plan.ts'
+import { applyRepairPatch, litePlanSchema, litePlanToPlan, mergeDecisions, planPatchSchema, planSchema, readAnswers, renderChecks, renderDecisionsFile, renderPlan, exploreSchema, researchSchema, touchesUi, validatePlan, type Exploration, type Plan, type Research, type Touch } from './plan.ts'
 import { system, researchSystem, researchInstructions, planningInstructions, repairInstructions, exploreSystem, exploreInstructions, liteInstructions } from './prompts.ts'
 import { tierLine, type SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 import { liteCompactPacket, planningRuleIds, planTier, repairRoundsFor, researchFromExploration, reusesExploration, specWriterHandoff, specWriterSection, tierRuleChecks, type SpecWriterHandoff } from './tier.ts'
@@ -245,7 +245,26 @@ export function planningPrompt(context: string, research: Research, instructions
  */
 export function repairPrompt(context: string, research: Research, plan: Plan, issues: string[], instructions: string = repairInstructions, pages: GuidelinePage[] = [], answers: readonly Answer[] = []): string {
   const compact = { touches: research.touches ?? [], decisions: research.decisions }
-  return `${context}\n\nRESEARCH (its touch list and decisions; its facts were settled in the plan. Read a file only for a line a fix needs):\n${JSON.stringify(compact)}${guidelinePagesSection(pages)}${raisedDecisionsSection(research)}${authorDecisionsSection(answers)}\n\nPREVIOUS PLAN:\n${JSON.stringify(plan)}\n\nPLAN CHECKS:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n\n${instructions}`
+  return `${context}\n\nRESEARCH (its touch list and decisions; its facts were settled in the plan. Read a file only for a line a fix needs):\n${JSON.stringify(compact)}${guidelinePagesSection(pages)}${raisedDecisionsSection(research)}${authorDecisionsSection(answers)}\n\nPREVIOUS PLAN:\n${JSON.stringify(plan)}\n\nPLAN CHECKS:\n${issues.map((issue) => `- ${issue}`).join('\n')}${missingTestKindHint(issues)}\n\n${instructions}`
+}
+
+/**
+ * The validator's test-kind rule (validatePlan): S, M and L plans need at least one `unit` and one
+ * `integration` test; only XS is exempt. Stated next to the test rules of the S combined prompt, which
+ * once wrote eight unit tests and no integration test (NOM-79 round 2, candidate-3).
+ */
+export const TEST_KINDS_RULE = 'TEST KINDS (validated; the plan is incomplete without them): on S, M and L the plan\'s tests include at least one case of kind "unit" AND at least one of kind "integration"; only XS is exempt. A change with little server behaviour of its own still needs the integration case: it may pin an unchanged contract a changed surface relies on (the route, query or middleware redirect the new link or screen reads). Like every case, it is written by a tests task that lists its id in testIds and its Feature ids in featureIds, and every implementation task of those Features depends on that tests task.'
+
+/**
+ * What a correction pass is told when the plan lacks a test kind (NOM-79 round 2, candidate-3): the
+ * repair added the integration cases and the change that creates their file, but no task listed their
+ * ids, so the merged plan failed six checks instead of one and was discarded. Names every link the
+ * validator checks for a new case.
+ */
+export function missingTestKindHint(issues: readonly string[]): string {
+  const kinds = issues.map((issue) => /^Missing (unit|integration) tests$/.exec(issue)?.[1]).filter((kind) => kind !== undefined)
+  if (!kinds.length) return ''
+  return `\n\nADDING THE MISSING ${kinds.join(' AND ').toUpperCase()} TEST: add the case to "tests" with kind ${kinds.map((kind) => `"${kind}"`).join(' or ')} (S, M and L need at least one unit and one integration case; an integration case may pin an unchanged contract a changed surface relies on). Then return, whole, the tests task that writes its file (its create or modify change of that path) with the new id in its testIds and the case's Feature ids in its featureIds; make every implementation task of those Features depend on that tests task (directly or through an earlier task), returning each task you change; and add the id to the verification task's testIds. A case no tests task lists in testIds fails "Test case has no writing task", and a file a tests task writes for no listed case fails "Test task changes a non-test target".`
 }
 
 /** The rule ids a set of plan checks names (`Uncovered guideline: REV-002`, or a rule cited in a problem). */
@@ -352,7 +371,9 @@ RESEARCH (the "research" field):
 ${args.researchInstructions ?? researchInstructions}
 
 PLAN (the "plan" field; RESEARCH below means your own "research" field):
-${args.planningInstructions ?? planningInstructions}`
+${args.planningInstructions ?? planningInstructions}
+
+${TEST_KINDS_RULE}`
 }
 
 /** The MCP tools, with every successful guideline-page read kept in `pages` (once per page) for planning. */
@@ -600,7 +621,7 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
         // A correction pass submits only what it changes (planPatchSchema), merged into the plan here.
         const patch = await trace.invoke({ phase: `repair-${round}`, model: models.planning, prompt: fix }, async (signal, hooks) => {
           const output = await structuredWithTools({ model: gateway(models.planning), system: planningSystem, prompt: `${fix}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: planPatchSchema, tools: planningTools, maxSteps: PLANNING_MAX_STEPS, maxOutputTokens: 24_000, reasoning: 'medium', submitName: 'submit_plan', abortSignal: signal, ...hooks })
-          return applyPlanPatch(before, planPatchSchema.parse(output))
+          return applyRepairPatch(before, planPatchSchema.parse(output))
         })
         const revised = patch
         if (!revised || planIssues({ spec, guidelines, repo, research, plan: revised, tier }).length >= issues.length) break

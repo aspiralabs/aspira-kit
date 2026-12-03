@@ -22,7 +22,7 @@ import type { SessionModel } from '@aspiralabs/ai/common/lib/session-model'
 import { taskModel, type Effort } from '@aspiralabs/ai/common/lib/model-config'
 import { z } from 'zod'
 import { fingerprintKnowledge, KnowledgeBlocked, knowledgeConfig, knowledgeFiles, knowledgeSource, loadKnowledge, REQUIRED_NAME, verifyGuidelines, type KnowledgeConfig, type KnowledgeFile } from './local-knowledge.ts'
-import { applyPlanPatch, exploreSchema, litePlanSchema, litePlanToPlan, planPatchSchema, planSchema, readAnswers, researchSchema, type Exploration, type Plan, type PlanPatch, type Research } from './plan.ts'
+import { applyRepairPatch, exploreSchema, litePlanSchema, litePlanToPlan, planPatchSchema, planSchema, readAnswers, researchSchema, type Exploration, type Plan, type PlanPatch, type Research } from './plan.ts'
 import { exploreInstructions, exploreSystem, liteInstructions } from './prompts.ts'
 import { tierLine, type SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 import { planTier, repairRoundsFor, researchFromExploration, reusesExploration, specWriterHandoff, specWriterSection } from './tier.ts'
@@ -362,7 +362,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
       const before: Plan = plan
       const repaired = await resolvePhase(`repair-${round}`, repairPrompt(`${runPacket}${repairContext(prepared, issues)}`, research, plan, issues, prompts.repairInstructions, pages, answers), planPatchSchema, (patch) => mergeProblem(before, patch))
       if (repaired.task !== undefined) return { ...base, stage: 'planning', tasks: [repaired.task] }
-      const merged = repaired.value === undefined ? undefined : applyPlanPatch(before, repaired.value)
+      const merged = repaired.value === undefined ? undefined : applyRepairPatch(before, repaired.value)
       if (merged === undefined || planIssues({ spec: prepared.spec, guidelines: prepared.guidelines, repo: prepared.repo, research, plan: merged, tier }).length >= issues.length) break
       plan = merged
     }
@@ -379,7 +379,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
 /** Why a correction pass's patch cannot be merged into the plan (a task left with no changes, a broken reference), or undefined. */
 function mergeProblem(plan: Plan, patch: PlanPatch): string | undefined {
   try {
-    applyPlanPatch(plan, patch)
+    applyRepairPatch(plan, patch)
     return undefined
   } catch (error) {
     return `The patch does not merge into the previous plan: ${error instanceof z.ZodError ? z.prettifyError(error).slice(0, 2000) : message(error)}`
