@@ -10,7 +10,7 @@ import { writeKnowledgeFolder, type WalkResult } from '@aspiralabs/ai/common/lib
 import { cloudRunNotes } from '../tools/export-review.ts'
 import { REVIEW_COMMENT_MARKER } from './github-comment.ts'
 import { buildPacket } from './packet.ts'
-import { KnowledgeBlocked, KnowledgeRequired, knowledgeConfig, planStep, runLocal, workDirFor, type LocalDeps, type LocalInput, type LocalResult, type LocalTask, type PendingPlan } from './local.ts'
+import { KnowledgeBlocked, KnowledgeRequired, knowledgeConfig, planStep, recordedTier, runLocal, workDirFor, type LocalDeps, type LocalInput, type LocalResult, type LocalTask, type PendingPlan } from './local.ts'
 import {
   SEATS,
   checkFindingsPrompt,
@@ -24,6 +24,7 @@ import {
   writeFindingsPrompt,
   writeReviewPrompt,
   type PrContext,
+  type Seat,
 } from './review.ts'
 
 const exec = promisify(execFile)
@@ -254,7 +255,7 @@ const finished = (result: LocalResult) => {
 describe('runLocal, local repository', () => {
   it('writes each task\'s exact review.ts prompt, with the sandbox paths mapped to the work directory', async () => {
     const { repo, git } = await gitRepo()
-    const first = pending(await runLocal({ source: repo }))
+    const first = pending(await runLocal({ source: repo, fullReview: true }))
     const work = join(repo, '.work', 'x', 'pr-review.local')
     expect(first).toMatchObject({ stage: 'seats', round: 1, maxRounds: 4, workDir: work })
     expect(first.tasks.map((t) => t.agent)).toEqual([...SEATS])
@@ -267,6 +268,7 @@ describe('runLocal, local repository', () => {
       packet: await readFile(join(work, 'packet.md'), 'utf8'),
       target: first.target,
       maxSeatCalls: 8,
+      packetRules: true,
     }
     expect(first.target).toEqual({ baseSha: await git('rev-parse', 'main'), headSha: await git('rev-parse', 'feat/x'), since: null })
     // The packet: built once, the index of the change and the required reading, the first thing in every prompt; no hunks.
@@ -296,30 +298,30 @@ describe('runLocal, local repository', () => {
     expect(await readFile(join(work, 'changed_files.txt'), 'utf8')).toBe('a.ts\nb.ts\n')
     expect(await readFile(join(work, 'pr.md'), 'utf8')).toContain('# feat: change a')
     // The work directory sits inside the reviewed working tree, and must not count as a change to it.
-    expect(pending(await runLocal({ source: repo })).tasks).toHaveLength(6)
+    expect(pending(await runLocal({ source: repo, fullReview: true })).tasks).toHaveLength(6)
   })
 
   it('asks for one retry on a schema rejection, then says the retry is spent', async () => {
     const { repo } = await gitRepo()
-    const first = pending(await runLocal({ source: repo }))
+    const first = pending(await runLocal({ source: repo, fullReview: true }))
     const [ava, ...rest] = first.tasks
     for (const task of rest) await answer(task, first.workDir)
     await writeFile(ava!.output, '{"agreed": "yes", "raised": [], "disputed": [], "openPoints": [], "note": ""}')
-    const retry = pending(await runLocal({ source: repo }))
+    const retry = pending(await runLocal({ source: repo, fullReview: true }))
     expect(retry.tasks).toHaveLength(1)
     expect(retry.tasks[0]).toMatchObject({ id: 'round-1-ava', retry: true })
     expect(retry.tasks[0]!.error).toContain('agreed')
     await writeFile(ava!.output, 'not json')
-    const spent = pending(await runLocal({ source: repo }))
+    const spent = pending(await runLocal({ source: repo, fullReview: true }))
     expect(spent.tasks[0]).toMatchObject({ id: 'round-1-ava', retry: false })
     expect(spent.tasks[0]!.error).toContain('JSON')
     await answer(ava!, first.workDir)
-    expect(pending(await runLocal({ source: repo }))).toMatchObject({ stage: 'verifier', round: 1 })
+    expect(pending(await runLocal({ source: repo, fullReview: true }))).toMatchObject({ stage: 'verifier', round: 1 })
   })
 
   it('exports the agent\'s layout into <repo>/.work/<ticket>/pr-review/ and ignores .work/ in git', async () => {
     const { repo } = await gitRepo()
-    const done = finished(await complete({ source: repo }))
+    const done = finished(await complete({ source: repo, fullReview: true }))
     const dir = join(repo, '.work', 'x', 'pr-review')
     expect(done).toMatchObject({ status: 'ready', dir, verdict: 'block', counts: counts(1), agreed: true, settled: true, rounds: 1, comment: null })
     expect((await readdir(dir)).sort()).toEqual(['changed_files.txt', 'conversation.md', 'cost.md', 'findings.md', 'pr.md', 'pr.patch', 'review.md', 'trace'])
@@ -355,10 +357,10 @@ describe('runLocal, local repository', () => {
 
   it('writes the documents that the writers and checkers hand back, once each and in order', async () => {
     const { repo } = await gitRepo()
-    let step = pending(await runLocal({ source: repo }))
+    let step = pending(await runLocal({ source: repo, fullReview: true }))
     while (step.stage !== 'documents') {
       for (const task of step.tasks) await answer(task, step.workDir)
-      step = pending(await runLocal({ source: repo }))
+      step = pending(await runLocal({ source: repo, fullReview: true }))
     }
     // Only the document turns are told to hand the document back, naming the file the driver writes.
     for (const task of step.tasks) {
@@ -366,7 +368,7 @@ describe('runLocal, local repository', () => {
     }
     expect(await readFile(join(step.workDir, 'prompts', 'round-1-ava.md'), 'utf8')).not.toContain('Do not write')
     for (const task of step.tasks) await answer(task, step.workDir, { handBack: true })
-    const checks = pending(await runLocal({ source: repo }))
+    const checks = pending(await runLocal({ source: repo, fullReview: true }))
     expect(checks.stage).toBe('checks')
     expect(await readFile(join(checks.workDir, 'findings.md'), 'utf8')).toBe(FINDINGS_MD)
     expect(await readFile(join(checks.workDir, 'review.md'), 'utf8')).toBe(REVIEW_MD)
@@ -581,7 +583,7 @@ describe('runLocal, engineering guidelines', () => {
     await loadedKnowledge(folder)
     const first = pending(await runLocal({ source: repo, knowledge: folder }))
     const work = first.workDir
-    const pr: PrContext = { label: `${repo} @ feat/x vs main`, repoPath: repo, knowledgePath: folder, knowledgeRequiredFile: join(folder, 'REQUIRED.md'), paths: workspacePaths(work), packet: await readFile(join(work, 'packet.md'), 'utf8'), target: first.target, maxSeatCalls: 8 }
+    const pr: PrContext = { label: `${repo} @ feat/x vs main`, repoPath: repo, knowledgePath: folder, knowledgeRequiredFile: join(folder, 'REQUIRED.md'), paths: workspacePaths(work), packet: await readFile(join(work, 'packet.md'), 'utf8'), target: first.target, maxSeatCalls: 8, packetRules: true, seats: first.seats.seats as Seat[] }
     for (const task of first.tasks) {
       const text = await readFile(task.prompt, 'utf8')
       expect(text.startsWith(sharedPrefix(pr))).toBe(true)
@@ -611,12 +613,12 @@ describe('runLocal, the agent\'s own sources', () => {
     const ava = join(agentDir, 'agent', 'subagents', 'ava', 'persona.md')
     await writeFile(ava, '# Ava\n\nVersion one of the security seat.\n')
     const { repo } = await gitRepo()
-    const first = pending(await runLocal({ source: repo }, { agentDir }))
+    const first = pending(await runLocal({ source: repo, fullReview: true }, { agentDir }))
     const before = await readFile(first.tasks[0]!.prompt, 'utf8')
     expect(before).toContain('\n\n---\n\n# Ava\n\nVersion one of the security seat.\n\n---\n\nYou are Ava, the security seat.')
     expect(before.indexOf('# Review packet')).toBeLessThan(before.indexOf('Version one of the security seat'))
     await writeFile(ava, '# Ava\n\nVersion two.\n')
-    const again = pending(await runLocal({ source: repo }, { agentDir }))
+    const again = pending(await runLocal({ source: repo, fullReview: true }, { agentDir }))
     const text = await readFile(again.tasks[0]!.prompt, 'utf8')
     expect(text).toContain('Version two.')
     expect(text).not.toContain('Version one')
@@ -706,7 +708,7 @@ describe('runLocal, budget and call cap', () => {
 describe('runLocal, one cached prefix', () => {
   it('the round-one prompt files of all six seats and Quinn share the full packet plus the shared instructions as their longest common prefix', async () => {
     const { repo } = await gitRepo()
-    const seats = pending(await runLocal({ source: repo }))
+    const seats = pending(await runLocal({ source: repo, fullReview: true }))
     const work = seats.workDir
     const pr: PrContext = {
       label: `${repo} @ feat/x vs main`,
@@ -720,7 +722,7 @@ describe('runLocal, one cached prefix', () => {
     }
     const files = await Promise.all(seats.tasks.map((task) => readFile(task.prompt, 'utf8')))
     for (const task of seats.tasks) await answer(task, work)
-    const quinn = pending(await runLocal({ source: repo }))
+    const quinn = pending(await runLocal({ source: repo, fullReview: true }))
     files.push(await readFile(quinn.tasks[0]!.prompt, 'utf8'))
     expect(files).toHaveLength(SEATS.length + 1)
     const shared = Buffer.byteLength(sharedPrefix(pr), 'utf8')
@@ -889,7 +891,7 @@ describe('T24: the brief in the packet, by review tree', () => {
       const packet = await readPacket(first.workDir)
       const label = packet.match(/^# Review packet: (.*)$/m)![1]!
       const changed = (await readFile(join(first.workDir, 'changed_files.txt'), 'utf8')).split('\n').filter((line) => line !== '')
-      const today = buildPacket({ label, description: await readFile(join(first.workDir, 'pr.md'), 'utf8'), patch: await readFile(join(first.workDir, 'pr.patch'), 'utf8'), changed, required: REQUIRED_MD, previousFindings: null })
+      const today = buildPacket({ label, description: await readFile(join(first.workDir, 'pr.md'), 'utf8'), patch: await readFile(join(first.workDir, 'pr.patch'), 'utf8'), changed, required: REQUIRED_MD, previousFindings: null, rules: '### testing.md\n- TST-001 Tests first.\n\nEvery rule line of those pages is here.' })
       expect(packet).toBe(today.text)
       expect(existsSync(join(repo, '.codebase-map'))).toBe(false)
       const done = finished(await complete({ source: repo }))
@@ -1003,4 +1005,42 @@ describe('cloudRunNotes (NOVA1.1)', () => {
     await writeFile(join(dir, 'aspira.json'), JSON.stringify({ useCodebaseMap: true }))
     expect(await cloudRunNotes(dir)).toEqual(['Codebase map: not used (cloud run)', BLAST])
   })
+})
+
+// SCOOP-66: the in-session review scales its seats with the size tier, routes them to the lighter model, and every
+// seat starts from the one packet with the guidelines' rule lines.
+describe('SCOOP-66: runLocal by size tier', () => {
+  it('runs a two-seat S panel on sonnet, Quinn on opus, one shared packet with the rules, and names the seats in the Run notes', async () => {
+    const { repo } = await gitRepo()
+    const first = pending(await runLocal({ source: repo }))
+    const packet = await readFile(join(first.workDir, 'packet.md'), 'utf8')
+    const prompts = await Promise.all(first.tasks.map((task) => readFile(task.prompt, 'utf8')))
+    expect({
+      tier: first.seats.tier,
+      from: first.seats.tierFrom,
+      seats: first.tasks.map((task) => task.agent),
+      models: first.tasks.map((task) => task.model),
+      rules: packet.includes('## Rules from the guidelines') && packet.includes('TST-001 Tests first.'),
+      shared: prompts.every((text) => text.startsWith(packet)),
+    }).toEqual({ tier: 's', from: 'diff', seats: ['nova', 'reba'], models: ['sonnet', 'sonnet'], rules: true, shared: true })
+    for (const task of first.tasks) await answer(task, first.workDir)
+    const quinn = pending(await runLocal({ source: repo }))
+    expect(quinn.tasks.map((task) => [task.agent, task.model])).toEqual([['quinn', 'opus']])
+    const done = finished(await complete({ source: repo }))
+    const findings = await readFile(join(done.dir, 'findings.md'), 'utf8')
+    expect({ seats: done.seats.seats, notes: findings.includes('- Seats: nova, reba (size tier S computed from the diff') }).toEqual({ seats: ['nova', 'reba'], notes: true })
+  }, SLOW)
+
+  it('takes the tier the ticket recorded, and --full-review runs all six', async () => {
+    const { repo } = await gitRepo()
+    const ticketDir = join(repo, '.work', 'kit-9')
+    await mkdir(join(ticketDir, 'plan.review', 'trace'), { recursive: true })
+    await writeFile(join(ticketDir, 'plan.review', 'trace', 'review.json'), JSON.stringify({ sizeTier: { tier: 'xs', reasons: ['1 file'] } }))
+    expect(await recordedTier(ticketDir)).toBe('xs')
+    const recorded = pending(await runLocal({ source: repo, ticketDir }))
+    expect({ tier: recorded.seats.tier, from: recorded.seats.tierFrom, count: recorded.tasks.length }).toEqual({ tier: 'xs', from: 'recorded', count: 2 })
+    const other = await gitRepo()
+    const full = pending(await runLocal({ source: other.repo, fullReview: true }))
+    expect(full.tasks.map((task) => task.agent)).toEqual(['ava', 'cole', 'nova', 'reba', 'dex', 'iris'])
+  }, SLOW)
 })

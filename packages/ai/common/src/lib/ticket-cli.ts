@@ -18,7 +18,7 @@ import { NO_RUN_ID_NOTICE, PARENT_RUN_FORMAT, checkParentRunArgument, cloudHandR
 export { REFUSED_EXIT }
 
 const usage = (skill: string) => [
-  `Usage: ticket.ts start [<ticket>] --repo DIR [--force-pull] [--force-run] [--dev NAME] [--parent-run RUN:NONCE]`,
+  `Usage: ticket.ts start [<ticket>] --repo DIR [--force-pull] [--force-run] [--dev NAME] [--parent-run RUN:NONCE] [--pr-url URL (pr-reviewer --pr: set the PR and move the card to In Review: Implementation)]`,
   `       ticket.ts finish --repo DIR --folder DIR --run-status STATUS [--ok | --failed (older launcher, ignored)] [--pr-url URL] [--export DIR] [--run-id ID --run-started ISO | --parent-run RUN:NONCE]`,
   `       ticket.ts resolve <ticket> --repo DIR`,
   `       ticket.ts record --repo DIR --file <run record JSON> [--skill S]`,
@@ -121,7 +121,7 @@ export async function ticketCli(
         if (folder !== null) argument = { ...argument, folder }
       }
       if (parentRun !== undefined) await checkParentRunArgument(argument.folder ?? null, parentRun, 'start')
-      const started = await startFlow({ skill, repo, argument, board: config.board, force: values['force-pull'] === true, forceRun: values['force-run'] === true, dev: values.dev, client: board, env })
+      const started = await startFlow({ skill, repo, argument, board: config.board, force: values['force-pull'] === true, forceRun: values['force-run'] === true, dev: values.dev, client: board, env, ...(values['pr-url'] === undefined ? {} : { prUrl: values['pr-url'] }) })
       const input = inputOf(skill, started.folder, started.trace.statusBefore ?? undefined)
       for (const [key, value] of Object.entries({ folder: started.folder, id: started.ticket.id, title: started.ticket.title, url: started.ticket.url, before: started.trace.statusBefore, status: started.ticket.status, pr: started.ticket.pr, input, pulled: started.pulled.join(' '), kept: started.kept.join(' ') })) io.out(line(key, value))
       // The run id is reserved once the gate passed, so a refused start reserves none (KIT-19, F1, F13).

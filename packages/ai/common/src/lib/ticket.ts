@@ -166,13 +166,37 @@ export const DUPLICATE_PAGES_MESSAGE = (id: string, title: string, urls: string[
   `${id} has ${urls.length} child pages titled "${title}" (${urls.join(', ')}); delete or rename all but one and rerun`
 
 export type GateCheck =
-  | { ok: true; retry: boolean; startMove: { from: string; to: string } | null }
+  | { ok: true; retry: boolean; startMove: { from: string; to: string } | null; /** SCOOP-66 --pr: the PR URL to set on the card first. */ setPr?: string }
   | { ok: false; message: string }
 
+/** A GitHub pull request URL, normalized (no trailing slash, query, fragment or /files tab), or null when it is not one (SCOOP-66 --pr). */
+export function parsePrUrl(value: string): string | null {
+  const match = value.trim().match(/^https:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)(?:\/(?:files|commits|checks|changes))?\/?(?:[?#].*)?$/)
+  return match === null ? null : `https://github.com/${match[1]}/${match[2]}/pull/${match[3]}`
+}
+
+/**
+ * The Statuses a `--pr` handoff moves to In Review: Implementation from (SCOOP-66): the implementation columns before
+ * review, where build-feature stops when it did not open the PR, or a human opened it by hand. An earlier card has no
+ * approved plan to review against, and a later one is merged; both are still refused.
+ */
+export const PR_HANDOFF_FROM = ['Ready: Plan', 'In Progress: Implementation'] as const
+export const PR_HANDOFF_TO = 'In Review: Implementation'
+
 /** The gate: may this skill run on a ticket in this Status, and does it make a start move. */
-export function checkGate(skill: Skill, ticket: Pick<Ticket, 'id' | 'title' | 'status' | 'pr' | 'type'> & { duplicatePages?: DuplicatePages }, options: { statusFlow?: boolean; pullRequest?: boolean } = {}): GateCheck {
+export function checkGate(skill: Skill, ticket: Pick<Ticket, 'id' | 'title' | 'status' | 'pr' | 'type'> & { duplicatePages?: DuplicatePages }, options: { statusFlow?: boolean; pullRequest?: boolean; prUrl?: string } = {}): GateCheck {
   const gate = GATES[skill]
   const name = `${ticket.id} ${ticket.title}`.trim()
+  // SCOOP-66: `--pr <url>` hands the reviewer a PR the card does not name yet: set it, move the card in, review.
+  if (options.prUrl !== undefined) {
+    if (skill !== 'pr-reviewer') return { ok: false, message: `--pr is for pr-reviewer only; ${skill} takes no PR URL. No model call was made.` }
+    const url = parsePrUrl(options.prUrl)
+    if (url === null) return { ok: false, message: `--pr ${options.prUrl} is not a GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>). No model call was made.` }
+    const setPr = ticket.pr?.trim() === url ? {} : { setPr: url }
+    if (options.statusFlow === false || ticket.status === PR_HANDOFF_TO) return { ok: true, retry: false, startMove: null, ...setPr }
+    if ((PR_HANDOFF_FROM as readonly string[]).includes(ticket.status)) return { ok: true, retry: false, startMove: { from: ticket.status, to: PR_HANDOFF_TO }, ...setPr }
+    return { ok: false, message: `${name} is "${ticket.status}"; pr-reviewer --pr moves a card to "${PR_HANDOFF_TO}" only from ${PR_HANDOFF_FROM.map((status) => `"${status}"`).join(' or ')}. No model call was made.` }
+  }
   if (gate.types !== undefined) {
     const type = (ticket.type ?? '').trim()
     // `<Type>` is the unfilled placeholder of the ticket.md format: the session never read the Type.

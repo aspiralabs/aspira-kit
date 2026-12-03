@@ -164,8 +164,52 @@ cmd_usage() {
   node_args
   (cd "$AGENT" && exec node "${NODE_ARGS[@]}" "$AGENT/scripts/usage.ts" "$@")
 }
+# SCOOP-66: wait for a stage's report without ever hanging. The driver renames an accepted report to
+# <output>.accepted, so a loop that watched only <output> never ended and kept the session alive after the run.
+# Exits 0 as soon as <output> is non-empty or a terminal name of it exists (<output>.accepted, <output>.rejected*),
+# 124 with a message after --timeout seconds (default BUILD_FEATURE_WAIT_TIMEOUT, else 3600), and reaps its own
+# sleep on exit, INT and TERM, so no child shell outlives it. --parent PID also ends it when that process is gone.
+cmd_wait_step() {
+  local output="" timeout=${BUILD_FEATURE_WAIT_TIMEOUT:-3600} interval=${BUILD_FEATURE_WAIT_INTERVAL:-5} parent="" start now found
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --timeout) [ $# -ge 2 ] || die "--timeout needs seconds"; timeout=$2; shift 2 ;;
+      --interval) [ $# -ge 2 ] || die "--interval needs seconds"; interval=$2; shift 2 ;;
+      --parent) [ $# -ge 2 ] || die "--parent needs a pid"; parent=$2; shift 2 ;;
+      -*) die "unknown option: $1" ;;
+      *) [ -z "$output" ] || die "wait-step takes one output file"; output=$1; shift ;;
+    esac
+  done
+  [ -n "$output" ] || die "usage: build-feature.sh wait-step <stage.output> [--timeout SECONDS] [--interval SECONDS] [--parent PID]"
+  [[ $timeout =~ ^[0-9]+$ ]] && [ "$timeout" -ge 1 ] || die "--timeout must be a whole number of seconds above 0"
+  [[ $interval =~ ^[0-9]+(\.[0-9]+)?$ ]] && [ "$interval" != 0 ] || die "--interval must be a number of seconds above 0"
+  [ -z "$parent" ] || [[ $parent =~ ^[0-9]+$ ]] || die "--parent must be a pid"
+  SLEEP_PID=""
+  reap() { [ -z "$SLEEP_PID" ] || kill "$SLEEP_PID" 2>/dev/null || true; SLEEP_PID=""; }
+  trap reap EXIT
+  trap 'reap; exit 130' INT
+  trap 'reap; exit 143' TERM
+  trap 'reap; exit 129' HUP
+  start=$(date +%s)
+  while :; do
+    if [ -s "$output" ]; then echo "ready: $output"; return 0; fi
+    for found in "$output.accepted" "$output".rejected*; do
+      if [ -e "$found" ]; then echo "ready: $found"; return 0; fi
+    done
+    if [ -n "$parent" ] && ! kill -0 "$parent" 2>/dev/null; then echo "$NAME: wait-step: the session (pid $parent) is gone; stopped waiting for $output" >&2; return 125; fi
+    now=$(date +%s)
+    if [ $((now - start)) -ge "$timeout" ]; then
+      echo "$NAME: wait-step: timed out after ${timeout}s waiting for $output (nor $output.accepted); the subagent may still be working: check it, then run this again or call local with --run" >&2
+      return 124
+    fi
+    sleep "$interval" & SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+  done
+}
 case ${1:-} in
   local) shift; cmd_local "$@" ;;
+  wait-step) shift; cmd_wait_step "$@" ;;
   usage) shift; cmd_usage "$@" ;;
   start|status|wait|watch) die "/aspira-build-feature has no $1: the run is always this session. Use local <ID> (steps in this session) or local <ID> --cloud (each step's cloud agent)." ;;
   *) usage ;;

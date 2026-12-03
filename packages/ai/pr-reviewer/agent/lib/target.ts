@@ -41,6 +41,10 @@ export const contextFileSchema = z.object({
   personas: personaSchema,
   /** The cost.md samples of this package's previous reviews, for the one-round estimate. */
   costSamples: z.array(costSampleSchema),
+  /** SCOOP-66: the seats this review runs (seats.ts); all six when absent (a context written before tiering). */
+  seats: z.array(z.enum(['ava', 'cole', 'nova', 'reba', 'dex', 'iris'])).min(1).optional(),
+  /** SCOOP-66: why those seats. */
+  seatReasons: z.array(z.string()).optional(),
 })
 export type ReviewContextFile = z.infer<typeof contextFileSchema>
 

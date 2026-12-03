@@ -83,6 +83,9 @@ function statusFlowOf(from: string): { statusFlow: boolean; pullRequest: boolean
   return { statusFlow, pullRequest }
 }
 
+/** What the gate reads: the statusFlow/pullRequest keys, and a --pr handoff's URL (SCOOP-66). */
+const gateOptions = (options: { repo: string; prUrl?: string | undefined }) => ({ ...statusFlowOf(options.repo), ...(options.prUrl === undefined ? {} : { prUrl: options.prUrl }) })
+
 /** aspira.json, or null when the project has no board. Throws when the file is not what kit init writes. */
 export async function readAspira(repo: string): Promise<AspiraConfig | null> {
   const { file, config } = readEffectiveAspira(repo)
@@ -254,6 +257,8 @@ export type FlowOptions = {
   /** A board client, for tests; default: board.ts on NOTION_TOKEN. */
   client?: Board
   env?: Record<string, string | undefined>
+  /** SCOOP-66: pr-reviewer --pr <url>: set the card's PR and move it to In Review: Implementation before the review. */
+  prUrl?: string
 }
 
 export type FlowStart = { ticket: TicketRecord; folder: string; trace: BoardTrace; pulled: string[]; kept: string[] }
@@ -265,7 +270,7 @@ export async function startFlow(options: FlowOptions): Promise<FlowStart> {
   const dev = options.dev ?? env[DEV_ENV] ?? DEFAULT_DEV
   if (options.argument.kind === 'path') throw new Error('startFlow needs a ticket; --no-ticket runs make no board actions')
   const ticket = await client.resolveTicket(options.argument.ref)
-  const gate = checkGate(options.skill, ticket, statusFlowOf(options.repo))
+  const gate = checkGate(options.skill, ticket, gateOptions(options))
   if (!gate.ok) throw new FlowRefused(gate.message)
   const folder = options.argument.folder ?? join(workDirFor(options.repo), workFolderName(ticket))
   const previous = previousPagesOf(await readTicketMd(folder))
@@ -311,16 +316,27 @@ export async function startFlow(options: FlowOptions): Promise<FlowStart> {
     const page = await markGroomPage({ client, ticket, folder, title: groomPull.title, page: pulledPages[groomPull.title], forceRun: options.forceRun === true, trace })
     current.pages = { ...current.pages, [groomPull.title]: page }
   }
+  const handoff = options.prUrl !== undefined
+  if (gate.setPr !== undefined) {
+    try {
+      await client.setProperty(ticket, 'PR', gate.setPr)
+      trace.actions.push(entry('set', `PR = ${gate.setPr} (--pr)`, ticket.status, ticket.status))
+      current.pr = gate.setPr
+    } catch (error) {
+      trace.actions.push(entry('set', `PR = ${gate.setPr} (--pr)`, ticket.status, ticket.status, false, message(error)))
+      throw error
+    }
+  }
   if (gate.startMove !== null) {
     try {
-      if (row.setsDev !== false) {
+      if (row.setsDev !== false && !handoff) {
         await client.setProperty(ticket, 'Dev', dev)
         trace.actions.push(entry('set', `Dev = ${dev}`, ticket.status, ticket.status))
       }
       const moved = await client.moveTicket(ticket, gate.startMove.from, gate.startMove.to)
       trace.actions.push(entry('move', `${moved.before} -> ${moved.after}`, moved.before, moved.after))
       current.status = moved.after
-      if (row.setsDev !== false) current.dev = dev
+      if (row.setsDev !== false && !handoff) current.dev = dev
       trace.statusAfter = moved.after
     } catch (error) {
       trace.actions.push(entry('move', `${gate.startMove.from} -> ${gate.startMove.to}`, ticket.status, ticket.status, false, message(error)))
@@ -950,6 +966,8 @@ export type LocalBoardState = {
   roundPullBefore?: Record<string, string>
   /** The groomer: the start time in this run's `Run: <startedAt> local in progress` marker. */
   startedAt?: string
+  /** SCOOP-66: the PR URL a --pr handoff asked the session to set on the card. */
+  prAsked?: string
   /** The groomer: the Grooming Decisions URL ticket.md showed when the push was asked for (a different one is a new page), and the round the verify last recorded a push for. */
   pushUrlBefore?: string
   verifiedRound?: number
@@ -979,6 +997,8 @@ export type LocalBoardOptions = {
   beforeClaim?: (ticket: TicketRecord) => void | Promise<void>
   /** A board client, for tests; default: board.ts on NOTION_TOKEN when it is set, else none (the session's ticket.md is all the driver reads). */
   client?: BoardWithPageMarkdown
+  /** SCOOP-66: pr-reviewer --pr <url>, as in FlowOptions: the PR set and the move listed before the review. */
+  prUrl?: string
 }
 
 /**
@@ -1110,7 +1130,7 @@ export async function localBoardStep(options: LocalBoardOptions): Promise<{ stag
     }
     state.folder = folder
     const ticket = await withLiveStatus(folder, written, client)
-    const gate = checkGate(options.skill, ticket, statusFlowOf(options.repo))
+    const gate = checkGate(options.skill, ticket, gateOptions(options))
     if (!gate.ok) throw new FlowRefused(gate.message)
     state.phase = 'sync'
     state.statusBefore = ticket.status
@@ -1124,11 +1144,11 @@ export async function localBoardStep(options: LocalBoardOptions): Promise<{ stag
   const local = await readTicketMd(folder)
   if (local === null) throw new FlowRefused(`${join(folder, TICKET_FILE)} is missing or not a ticket file; delete ${options.stateDir} and start over`)
   let ticket = local
-  let gate = checkGate(options.skill, ticket, statusFlowOf(options.repo))
+  let gate = checkGate(options.skill, ticket, gateOptions(options))
   // A Status ticket.md kept from before a hand move on the board is read again before it refuses (KIT-91).
   if (!gate.ok) {
     ticket = await withLiveStatus(folder, ticket, client)
-    gate = checkGate(options.skill, ticket, statusFlowOf(options.repo))
+    gate = checkGate(options.skill, ticket, gateOptions(options))
   }
   if (!gate.ok) throw new FlowRefused(gate.message)
   const plan = await pullPlan(options.skill, ticket, folder, state.previous, options.force === true, client)
@@ -1172,8 +1192,16 @@ export async function localBoardStep(options: LocalBoardOptions): Promise<{ stag
   }
   if (options.beforeClaim !== undefined) await options.beforeClaim(ticket)
   const claim: BoardAction[] = []
+  const handoff = options.prUrl !== undefined
+  if (gate.setPr !== undefined) {
+    claim.push({ action: 'set', page: ticket.url, name: 'PR', value: gate.setPr, then: `set PR to "${gate.setPr}" in ${join(folder, TICKET_FILE)}` })
+    if (state.prAsked !== gate.setPr) {
+      state.prAsked = gate.setPr
+      await saveState(options.stateDir, state)
+    }
+  }
   if (gate.startMove !== null) {
-    if (row.setsDev !== false) claim.push({ action: 'set', page: ticket.url, name: 'Dev', value: dev, then: `set Dev to "${dev}" in ${join(folder, TICKET_FILE)}` })
+    if (row.setsDev !== false && !handoff) claim.push({ action: 'set', page: ticket.url, name: 'Dev', value: dev, then: `set Dev to "${dev}" in ${join(folder, TICKET_FILE)}` })
     claim.push({ action: 'move', page: ticket.url, from: gate.startMove.from, to: gate.startMove.to, then: `set Status to "${gate.startMove.to}" in ${join(folder, TICKET_FILE)}` })
   }
   // The groomer's marker goes on the page with the first sync, after the pull, before the claim.
@@ -1207,8 +1235,9 @@ export async function localBoardStep(options: LocalBoardOptions): Promise<{ stag
     await recordPulled(folder, plan.filter((item) => !pending.includes(item)).map((item) => item.file))
     if (client !== undefined) await recordPageHashes(folder, client, plan.filter((item) => !(row.pulls ?? []).some((pull) => pull.title === item.title)).map((item) => ({ file: item.file, pageId: ticket.pages[item.title]!.id })))
     if (groomPull !== undefined && row.record !== undefined && state.startedAt !== undefined) trace.actions.push(entry('mark', `${runMarkerText(state.startedAt, 'local')} -> ${groomPull.title} by the session`, state.statusBefore ?? ticket.status, state.statusBefore ?? ticket.status))
+    if (state.prAsked !== undefined && ticket.pr?.trim() === state.prAsked) trace.actions.push(entry('set', `PR = ${state.prAsked} (--pr) by the session`, state.statusBefore ?? ticket.status, state.statusBefore ?? ticket.status))
     if (state.statusBefore !== null && ticket.status !== state.statusBefore) {
-      if (row.setsDev !== false) trace.actions.push(entry('set', `Dev = ${ticket.dev ?? dev} by the session`, state.statusBefore, state.statusBefore))
+      if (row.setsDev !== false && !handoff) trace.actions.push(entry('set', `Dev = ${ticket.dev ?? dev} by the session`, state.statusBefore, state.statusBefore))
       trace.actions.push(entry('move', `${state.statusBefore} -> ${ticket.status} by the session`, state.statusBefore, ticket.status))
     }
     trace.statusAfter = ticket.status

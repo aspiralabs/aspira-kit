@@ -115,6 +115,9 @@ export function gitWorktreeAdd(options: SystemOptions, path: string, branch: str
 export const gitCheckIgnore = (options: SystemOptions, path: string) => run('git', GIT_ARGS.checkIgnore(path), options)
 /** A file's contents at `rev`; non-zero when the revision or the file is not there. */
 export const gitShowFile = (options: SystemOptions, rev: string, path: string) => run('git', GIT_ARGS.show(rev, path), options)
+
+/** The merge-base of HEAD and a ref (SCOOP-66: the gate's baseline), as a full sha on stdout. */
+export const gitMergeBase = (options: SystemOptions, ref: string) => run('git', ['merge-base', 'HEAD', ref], options)
 /** The files changed on the branch since it left the base branch (origin's base when it is known); none when neither is known. */
 export async function gitBranchFiles(options: SystemOptions, baseBranch: string): Promise<string[]> {
   for (const base of [`origin/${baseBranch}`, baseBranch]) {

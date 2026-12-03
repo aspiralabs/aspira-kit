@@ -7,7 +7,7 @@ import { z } from 'zod'
 import {
   OUTPUT_VALIDATORS,
   SANDBOX_PATHS,
-  SEATS,
+  seatsOf,
   checkFindingsPrompt,
   normalizeCounts,
   openingPrompt,
@@ -103,13 +103,14 @@ export function planStep(input: PlanInput): PendingPlan | DonePlan {
   const pendingOf = (results: { task?: PlanTask }[]) => results.flatMap((r) => (r.task === undefined ? [] : [r.task]))
 
   let round = 0
-  let seats: TurnOutput[] = SEATS.map(() => NO_TURN)
+  const panel = seatsOf(pr)
+  let seats: TurnOutput[] = panel.map(() => NO_TURN)
   let quinn: VerifyOutput = NO_VERIFY
   let settled = false
 
   while (round < maxRounds) {
     round += 1
-    const turns = SEATS.map((seat) =>
+    const turns = panel.map((seat) =>
       resolveTurn(
         { id: `round-${round}-${seat}`, agent: seat, kind: 'turn', stage: 'seats', round, prompt: round === 1 ? openingPrompt(seat, pr) : turnPrompt(seat, round, pr) },
         OUTPUT_VALIDATORS.turn,

@@ -212,3 +212,27 @@ it('T56 runs the agent `kit package-dir` names, never the project node_modules o
   await writeFile(join(bare, 'idea.md'), 'Let people save items.')
   await expect(exec('bash', [launcher, 'local', '.', '--no-ticket'], { cwd: bare, env: env })).rejects.toThrow('no Aspira project here')
 })
+
+// SCOOP-66: --pr <url> (a PR the card does not name yet), --size and --full-review reach the local driver; a bad URL
+// is refused (exit 3) before node runs, and --pr does not go with --no-ticket.
+it('passes --pr, --size and --full-review to the local driver, and refuses a bad --pr before anything runs', async () => {
+  const { repo, env, calls, launcher } = await stubs(false)
+  const run = (args: string[]) => exec('bash', [launcher, ...args], { cwd: repo, env }).then(() => 0, (error: { code: number }) => error.code)
+  await writeFile(join(dirname(repo), 'arguments'), '')
+  const ok = await run(['local', 'SCOOP-66', '--pr', 'https://github.com/aspiralabs/scoopline/pull/56', '--size', 'M', '--full-review'])
+  const args = (await calls()).at(-1)!
+  const at = (flag: string) => args[args.indexOf(flag) + 1]
+  const bad = await run(['local', 'SCOOP-66', '--pr', 'aspiralabs/scoopline#56'])
+  const noTicket = await run(['local', 'https://github.com/aspiralabs/scoopline/pull/56', '--no-ticket', '--pr', 'https://github.com/aspiralabs/scoopline/pull/56'])
+  const size = await run(['local', 'SCOOP-66', '--size', 'xl'])
+  expect({ ok, pr: at('--pr'), size: at('--size'), full: args.includes('--full-review'), bad, noTicket, sizeCode: size, ranAfterRefusals: (await calls()).length }).toEqual({
+    ok: 0,
+    pr: 'https://github.com/aspiralabs/scoopline/pull/56',
+    size: 'm',
+    full: true,
+    bad: 3,
+    noTicket: 1,
+    sizeCode: 1,
+    ranAfterRefusals: 0,
+  })
+})

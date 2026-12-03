@@ -47,7 +47,7 @@ import { GATES } from './ticket.ts'
  * that build-feature run and writes no telemetry of its own. `attach` is the session's result of
  * the telemetry attach action, passed to the verify step.
  */
-export type DriverTicketArgs = { positional?: string; noTicket?: boolean; forcePull?: boolean; forceRun?: boolean; verify?: boolean; finish?: boolean; parentRun?: string; attach?: TelemetryAttachResult }
+export type DriverTicketArgs = { positional?: string; noTicket?: boolean; forcePull?: boolean; forceRun?: boolean; verify?: boolean; finish?: boolean; parentRun?: string; attach?: TelemetryAttachResult; /** SCOOP-66: pr-reviewer --pr <url>. */ prUrl?: string }
 
 export type DriverContext = {
   skill: Skill
@@ -166,7 +166,7 @@ export async function beforeRun(context: DriverContext, args: DriverTicketArgs):
     await mkdir(stateDir, { recursive: true })
     await rename(join(shared, 'board.json'), join(stateDir, 'board.json'))
   }
-  const step = await localBoardStep({ skill: context.skill, repo: context.repo, argument, board: config.board, stateDir, force: args.forcePull, forceRun: args.forceRun, dev: context.dev, env: context.env, ...(context.beforeClaim === undefined ? {} : { beforeClaim: context.beforeClaim }) })
+  const step = await localBoardStep({ skill: context.skill, repo: context.repo, argument, board: config.board, stateDir, force: args.forcePull, forceRun: args.forceRun, dev: context.dev, env: context.env, ...(context.beforeClaim === undefined ? {} : { beforeClaim: context.beforeClaim }), ...(args.prUrl === undefined ? {} : { prUrl: args.prUrl }) })
   if ('stage' in step) {
     // Never clobber a note a finished run already left (Step 6's Next action, say) with a bare
     // "still resolving" announcement: only write one here when the ticket has none yet.
