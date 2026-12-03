@@ -9,8 +9,8 @@
 //   l      6    all six
 //   --full-review: all six, whatever the tier.
 //
-// The tier is the one the spec writer or planner recorded for the ticket (trace/review.json `sizeTier`), else
-// --size, else computed from the changed paths by the same deterministic rules (common/lib/size-tier.ts; a
+// The tier is --size when given, else the one the spec writer or planner recorded for the ticket
+// (trace/review.json `sizeTier`), else computed from the changed paths by the same deterministic rules (common/lib/size-tier.ts; a
 // risky path is at least m). Within the cap, the seats the diff needs come first, in this priority:
 //
 //   ava   security        an API route, auth/session/permission, schema, migration, env/config or secret path,
