@@ -10,6 +10,8 @@ import { inspectKnowledge, knowledgeConfig } from './local-knowledge.ts'
 import { runLocal, workerBriefTemplate, type LocalResult, exportDirOf } from './local.ts'
 import { rewriteNotesFile } from './notes.ts'
 import { writeSnapshot } from './snapshot.test-helper.ts'
+import { localInstructions, procedurePacket } from './procedure-packet.ts'
+import { RESEARCH_RULE } from '@aspiralabs/ai/common/lib/research-rule'
 
 const exec = promisify(execFile)
 const PACKAGE = join(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -142,8 +144,9 @@ it('builds REQUIRED.md like load-knowledge, then writes a plan prompt that embed
   const task = result.tasks[0]!
   expect(task).toMatchObject({ id: 'plan', agent: 'orchestrator', output: join(work, 'plan.json'), schema: 'PLAN' })
   const prompt = await readFile(task.prompt, 'utf8')
-  expect(prompt).toContain(await readFile(join(pkg, PROCEDURE), 'utf8'))
-  expect(prompt).toContain(await readFile(join(pkg, INSTRUCTIONS), 'utf8'))
+  // SCOOP-66 speed: the stage's own sections and the always-on ones, cut verbatim from the live file; the local part of the instructions.
+  expect(prompt).toContain(procedurePacket(await readFile(join(pkg, PROCEDURE), 'utf8'), ['Run to completion', 1, 2, 3], PROCEDURE).text)
+  expect(prompt).toContain(localInstructions(await readFile(join(pkg, INSTRUCTIONS), 'utf8'), RESEARCH_RULE))
   expect(prompt).toContain(required)
   expect(prompt).toContain(join(knowledge, 'common-patterns.md'))
   expect(prompt).toContain('## 3. Draft the plan')
@@ -159,7 +162,7 @@ it('uses the package files when no package is injected', async () => {
   await writeKnowledge(knowledge)
   const result = staged(await runLocal({ source: spec }, { env }))
   const prompt = await readFile(result.tasks[0]!.prompt, 'utf8')
-  expect(prompt).toContain(await readFile(join(PACKAGE, PROCEDURE), 'utf8'))
+  expect(prompt).toContain(procedurePacket(await readFile(join(PACKAGE, PROCEDURE), 'utf8'), ['Run to completion', 1, 2, 3], PROCEDURE).text)
 })
 
 it('refuses a knowledge folder that changed after the run started', async () => {
@@ -288,6 +291,9 @@ it('runs the plan in waves: worker briefs from the procedure, schema checks with
   expect(verifyPrompt).toContain(join(work, 'handoff-notes.md'))
   expect(verifyPrompt).toContain('badgeCount')
   expect(verifyPrompt).toContain('"Testing Standards"')
+  // The final checks: the verification task's command, once, with the file its output is saved to.
+  expect(verifyPrompt).toContain('### Final checks')
+  expect(verifyPrompt).toContain(`\`pnpm test > ${join(work, 'implementation.local/verify/pnpm-test.log')} 2>&1; echo "exit=$?"\``)
   const features = [{ id: 'F1', tasks: ['P3'], tests: ['T1'], passing: true }, { id: 'F2', tasks: ['P4'], tests: ['T2'], passing: true }]
   const summary = { status: 'done', features, deviations: [], blockers: [], assumptions: [] }
   // Without the three fields the output fails the schema like any other.
@@ -305,7 +311,7 @@ it('runs the plan in waves: worker briefs from the procedure, schema checks with
   expect(unchecked.tasks[0]!.retry).toBe(false)
   const dependenciesAdded = [{ name: 'left-pad', version: '1.3.0', app: 'root', scope: 'runtime', native: true, approval: 'not listed' }, { name: 'msw', version: '2.0.0', app: 'root', scope: 'dev', native: false, approval: 'Trial' }]
   const notesRewritten = [{ file: join(work, 'handoff-notes.md'), action: 'rewritten' }]
-  await writeFile(join(work, 'implementation.md'), '# Implementation\n\n## What it fixed\n\nScope: web.\n\n1. Members could not see their badge count.\n   - Before: no badge.\n   - Now: the header shows it.\n\n## Dependencies added\n\n- `left-pad`\n\n## Mid-build notes\n\n- handoff-notes.md: rewritten\n\n## Proposed Slop Repo entries\n\nNone: no bugs were found and fixed\n')
+  await writeFile(join(work, 'implementation.md'), '# Implementation\n\n## What it fixed\n\nScope: web.\n\n1. Members could not see their badge count.\n   - Before: no badge.\n   - Now: the header shows it.\n\n## Dependencies added\n\n- `left-pad`\n\n## Mid-build notes\n\n- handoff-notes.md: rewritten\n\n## Proposed Slop Repo entries\n\nNone: no bugs were found and fixed\n\n## Verification record\n\n- `pnpm test`: exit 0 (log verify/pnpm-test.log)\n')
   // A notes file that still names a missing symbol, or carries no header, is not rewritten.
   await writeFile(verify.tasks[0]!.output, JSON.stringify({ ...claimed, dependenciesAdded, notesRewritten, slopEntries: [{ rule: 'x', area: 'Nowhere', whatWentWrong: 'y', source: 'z' }] }))
   const stale = staged(await step())

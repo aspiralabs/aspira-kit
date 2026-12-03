@@ -149,6 +149,8 @@ try {
         ...(values.work === undefined ? {} : { work: values.work }),
         serial: values.serial === true,
         finish: values.finish === true,
+        // SCOOP-66 speed: a build-feature step leaves the project gate's own checks to the gate.
+        parentRun: values['parent-run'] !== undefined,
       })
       const exported = result.pending ? null : exportDirOf(result)
       if (exported !== null) await recordAgentVersion(exported, agent)

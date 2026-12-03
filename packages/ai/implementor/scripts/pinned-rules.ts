@@ -4,7 +4,7 @@
 // phrase and keep the reason. The skill test uses the same list the other way round: none of
 // these sentences may appear in the Claude Code skill, which only launches the agent.
 
-/** The implementor's procedure: eve loads it with load_skill, and --local embeds it in every prompt. */
+/** The implementor's procedure: eve loads it with load_skill, and --local cuts each prompt's sections from it (procedure-packet.ts). */
 export const PROCEDURE = 'agent/skills/aspira-implementor/SKILL.md'
 /** The implementor's system prompt (cloud differences). */
 export const INSTRUCTIONS = 'agent/instructions.md'
