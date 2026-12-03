@@ -150,7 +150,8 @@ client_root() {
 agent_node() {  # agent_node SCRIPT ARG...: run an agent script with node, from the agent directory
   local script=$1; shift
   node_args
-  (cd "$AGENT" && exec node "${NODE_ARGS[@]}" "$AGENT/$script" "$@")
+  # The session's own directory, before the cd: the prompts leave out the repository instructions Claude Code already loads there (NOM-79 round 2).
+  (export ASPIRA_SESSION_CWD="${ASPIRA_SESSION_CWD:-$PWD}"; cd "$AGENT" && exec node "${NODE_ARGS[@]}" "$AGENT/$script" "$@")
 }
 eve_bin() { find_up_module "$AGENT" eve/bin/eve.js || die "eve is not installed beside $AGENT; reinstall @aspiralabs/ai"; }
 # Prints "Run status: <status>" and, when the record carries one, its reason line, for the run

@@ -106,12 +106,14 @@ export const CRITIC_MAX_STEPS = 6
 
 /** The review phases: structured research and reconciliation, tool-using specialists. */
 export function reviewModelCall(session: ModelSession, models: ReviewModels, tools: ToolSet, componentTool?: string): Call {
-  return async ({ phase, prompt, signal }) => {
+  return async ({ phase, prompt, signal, reconciles }) => {
     // Research and reconciliation read too (KIT-54, David: no phase is walled off from the repository, Notion or the web): a tool loop over the same tools the specialists have, ending in a submit.
     if (phase === 'research') return session.toolLoop({ phase, model: models.frontier, system: systemPrompt, prompt: `${prompt}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: reviewSchema, tools, signal, maxSteps: RESEARCH_MAX_STEPS, maxOutputTokens: 8_000, submitName: 'submit_research' })
     if (phase === 'synthesis') return session.toolLoop({ phase, model: models.reconciliation, system: systemPrompt, prompt: `${prompt}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: synthesisSchema, tools, signal, maxSteps: SYNTHESIS_MAX_STEPS, maxOutputTokens: 20_000, submitName: 'submit_synthesis', reasoning: 'medium' })
     // The XS/S critic (NOM-79): one specialist seat that also reconciles, so it gets the reconciliation's output budget.
     if (phase === 'critic') return session.toolLoop({ phase, model: models.specialist, system: systemPrompt, prompt: `${prompt}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: criticSchema, tools, signal, maxSteps: CRITIC_MAX_STEPS, maxOutputTokens: 12_000, submitName: 'submit_critic' })
+    // The S lens beside the critic (NOM-79 round 2) reconciles its own findings, so it answers with the critic's schema and budget.
+    if (reconciles) return session.toolLoop({ phase, model: models.specialist, system: systemPrompt, prompt, schema: criticSchema, tools, signal, maxSteps: SPECIALIST_MAX_STEPS, maxOutputTokens: 12_000, submitName: 'submit_review', firstTool: phase === 'ui' ? componentTool : undefined })
     return session.toolLoop({ phase, model: models.specialist, system: systemPrompt, prompt, schema: reviewSchema, tools, signal, maxSteps: SPECIALIST_MAX_STEPS, maxOutputTokens: 5_000, submitName: 'submit_review', firstTool: phase === 'ui' ? componentTool : undefined })
   }
 }

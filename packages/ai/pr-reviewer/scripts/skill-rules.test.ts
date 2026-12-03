@@ -25,7 +25,7 @@ const rules = [
   { reason: 'the orchestrator rules live in the agent and are read at runtime, never restated here', file: skill, phrase: 'read the file named in `orchestrator` in full' },
   { reason: 'local mode is only faithful if each task gets the exact agent prompt', file: skill, phrase: 'do not edit the prompt files' },
   { reason: 'the six seats of a round are independent lenses; run one after another they cost six times the wall clock', file: skill, phrase: 'Launch all six seat tasks **in one message**' },
-  { reason: 'a subagent told anything beyond the file names drifts from the agent prompt', file: skill, phrase: 'Read <prompt> in full and follow it exactly. Write your JSON result to <output>. Reply with one line.' },
+  { reason: 'a subagent told anything beyond the file names drifts from the agent prompt', file: skill, phrase: 'Read <prompt> with the Read tool (not cat or another Bash command) and follow it exactly. Write your JSON result to <output> with the Write tool. Reply with one line.' },
   { reason: 'the round loop and its stop rule belong to the driver, not the session', file: skill, phrase: 'until the driver says the rounds are done' },
   { reason: 'local mode runs every seat and the verifier on one model in one session; it must be labelled as not independent', file: skill, phrase: 'The default mode is not independent of this session' },
   { reason: 'every seat runs on the session model; the cross-vendor verifier of the default mode is gone', file: skill, phrase: "every seat and Quinn run on this session's model" },

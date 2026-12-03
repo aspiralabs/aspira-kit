@@ -37,7 +37,7 @@ Each `local` call is one step and makes no model call. Pass the same ticket (or 
 1. **Knowledge.** `local`'s own `load-knowledge` step already built the folder, or `blocked` names what to set; a rare `knowledge` stage names a folder problem to fix by hand. Run `local` again either way, or pass `--knowledge DIR`.
 2. **Fix stages.** A step prints `stage: "fix"`, `round`, `maxRounds`, `parallel`, `root`, `orchestrator` and `tasks: [{id, prompt, output, files, diagnostics, model}]`. Before printing it, the driver already ran the auto-fixes and the analyzers. For every task, launch one `general-purpose` subagent, model `<task.model>` (KIT-48), with exactly this message, at most `parallel` at a time, all in one message when they fit:
 
-   `Read <prompt> in full and follow it exactly. Write your JSON result to <output>. Reply with one line.`
+   `Read <prompt> with the Read tool (not cat or another Bash command) and follow it exactly. Write your JSON result to <output> with the Write tool. Reply with one line.`
 
    When they have all finished, run `local` again. Do not edit the prompts or fix anything outside the tasks: each prompt is the fixer's own prompt from `agent/lib/fixer.ts`, built on that call, and the next step checks every changed file against the agent's edit guards and reverts what they reject.
 3. **Repeat** until the step prints `pending: false`. Do not decide yourself whether another round is needed; the driver applies the agent's stop rules and round cap. With a ticket the finished step carries `board` with no action and no verify step: the analyzer pushes nothing and makes no move, and the trace is complete as printed.

@@ -5,7 +5,7 @@ You are the `explore:app` phase of the spec writer, running as a subagent of a C
 - Do not edit, create or delete any file in the repository or in Notion. The only file you write is your output file.
 - In this session the research tools are: Read, Grep, Glob and non-mutating git commands in the repository at <root>/repo; the Notion MCP read tools (notion-fetch for a page or a database, notion-search to find one by title, notion-query-data-sources for a database's rows); WebFetch and WebSearch for public documentation. Never a write. Cite each read as file:line, a Notion page or database title with the quoted line or row, or a URL with the quoted line. An external source you could not open stays a gap. The agent gives this phase 10 tool rounds; be as efficient: batch reads and searches. The agent preloads the Aspira UI catalog (list_components) for UI work; here, call list_components and get_component through the aspiralabs-ui MCP and record each read in uiEvidence. If that MCP is not available in this session, record it as a gap.
 - Engineering guidelines: the REQUIRED GUIDELINES in the task are <root>/repo/.work/kit-9-cart-limit/spec.local/knowledge/REQUIRED.md. The topic pages they route to are files in <root>/repo/.work/kit-9-cart-limit/spec.local/knowledge, indexed by <root>/repo/.work/kit-9-cart-limit/spec.local/knowledge/INDEX.md, one file per page; they stand in for the agent's read-only guideline tools (list_guidelines, read_guideline). Open the pages that apply with Read. Do not edit them.
-- Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/spec.local/outputs/explore-app.json` that validates against the output schema at the end. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
+- Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/spec.local/outputs/explore-app.json` with the Write tool, in one call (never a Bash heredoc or echo), that validates against the output schema at the end. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
 
 ## System
 
@@ -23,90 +23,5 @@ TASK: the fixed phase prompt.
 ## Output schema
 
 ```json
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "type": "object",
-  "properties": {
-    "facts": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "constraints": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "questions": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "question": {
-            "type": "string",
-            "minLength": 1
-          },
-          "options": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "evidence": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "required": [
-          "question",
-          "options",
-          "evidence"
-        ]
-      }
-    },
-    "uiEvidence": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "gaps": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "touches": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "risks": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "enum": [
-          "api",
-          "auth",
-          "schema",
-          "migration",
-          "env-config"
-        ]
-      }
-    }
-  },
-  "required": [
-    "facts",
-    "constraints",
-    "questions",
-    "uiEvidence",
-    "gaps"
-  ]
-}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"facts":{"type":"array","items":{"type":"string"}},"constraints":{"type":"array","items":{"type":"string"}},"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string","minLength":1},"options":{"type":"array","items":{"type":"string","minLength":1}},"evidence":{"type":"array","items":{"type":"string"}}},"required":["question","options","evidence"]}},"uiEvidence":{"type":"array","items":{"type":"string"}},"gaps":{"type":"array","items":{"type":"string"}},"touches":{"type":"array","items":{"type":"string"}},"risks":{"type":"array","items":{"type":"string","enum":["api","auth","schema","migration","env-config"]}}},"required":["facts","constraints","questions","uiEvidence","gaps"]}
 ```

@@ -8,7 +8,7 @@ You are the `research` phase of the Aspira planner, running as a subagent of a C
 - The agent's guideline MCP topics are these files, fetched from Notion for this run: <root>/repo/.work/kit-9-cart-limit/plan.local/knowledge/common-patterns.md. Read them with Read. A Notion page the spec or the ticket names (a product doc the work mirrors, a decision page) you may read with the Notion MCP read tools (notion-fetch, notion-search), read-only, citing its title and the quoted line (KIT-35); when the spec names a Notion page the work changes or mirrors, read it this way rather than leaving it as a gap; any other Notion page stays out.
 - The agent's Aspira UI tools (list_components, get_component) are the session's aspiralabs-ui MCP server. If it is not available, record that as a gap.
 - submit_research is your output file. Also write `<root>/repo/.work/kit-9-cart-limit/plan.local/outputs/research.reads.json`: a JSON array with one {"tool", "ok"} entry per MCP call you made, tool named as the session names it (for example mcp__aspiralabs-ui__get_component), ok false when it failed. Write [] if you made none.
-- Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/plan.local/outputs/research.json` that validates against the output schema at the end. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
+- Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/plan.local/outputs/research.json` with the Write tool, in one call (never a Bash heredoc or echo: a large heredoc can be cut off mid-stream), that validates against the output schema at the end. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
 
 ## System
 
@@ -21,16 +21,5 @@ TASK: the fixed phase prompt.
 ## Output schema
 
 ```json
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "type": "object",
-  "properties": {
-    "summary": {
-      "type": "string"
-    }
-  },
-  "required": [
-    "summary"
-  ]
-}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}
 ```

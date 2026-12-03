@@ -106,6 +106,23 @@ export type SourcePacketOptions = {
   window?: number
   /** Only focus files under one of these directories (one explorer's area). */
   within?: readonly string[]
+  /** A file at most this many lines is inlined whole (default SOURCE_WHOLE_LINES); a longer one only in windows. */
+  wholeLines?: number
+  /** The most OTHER CANDIDATE FILES listed by name; the rest are counted. */
+  maxOthers?: number
+}
+
+/**
+ * The source budget a --local phase gets by tier (NOM-79 round 2): XS and S inline only short files whole
+ * and ±10- or ±12-line windows around the cited lines of the rest, within 6KB and 9KB; M and L ±30-line
+ * windows within 24KB (files over 80 lines in windows), so the prompt file stays under Claude Code's 25k-token Read cap. Cloud runs keep
+ * the default budget.
+ */
+export const LOCAL_SOURCE_BUDGET: Record<'xs' | 's' | 'm' | 'l', Pick<SourcePacketOptions, 'budgetBytes' | 'window' | 'wholeLines' | 'maxOthers'>> = {
+  xs: { budgetBytes: 6_000, window: 10, wholeLines: 30, maxOthers: 15 },
+  s: { budgetBytes: 9_000, window: 12, wholeLines: 30, maxOthers: 20 },
+  m: { budgetBytes: 24_000, window: 30, wholeLines: 80 },
+  l: { budgetBytes: 24_000, window: 30, wholeLines: 80 },
 }
 
 /** The test files beside a source file: `<stem>.test.*` / `<stem>.spec.*` in its directory or a `__tests__` directory next to it. */
@@ -137,12 +154,13 @@ function citedLines(file: string, texts: readonly string[]): [number, number][] 
 }
 
 /** One file as the budgeted packet shows it: whole when short, else line windows around its cited lines, else its head. */
-function sourceBlock(file: string, text: string, texts: readonly string[], window: number): string {
+function sourceBlock(file: string, text: string, texts: readonly string[], window: number, whole: number = SOURCE_WHOLE_LINES): string {
   const lines = text.split('\n')
   const numbered = (from: number, to: number) => lines.slice(from - 1, to).map((line, index) => `${from + index}: ${line}`).join('\n')
-  if (lines.length <= SOURCE_WHOLE_LINES) return `SOURCE ${file} (${lines.length} lines)\n${numbered(1, lines.length)}`
+  if (lines.length <= whole) return `SOURCE ${file} (${lines.length} lines)\n${numbered(1, lines.length)}`
   const cited = citedLines(file, texts)
-  if (!cited.length) return `SOURCE ${file} (${lines.length} lines; lines 1-${SOURCE_HEAD_LINES} shown, nothing cites a line in it: read the rest with read_files when you need it)\n${numbered(1, SOURCE_HEAD_LINES)}`
+  const head = Math.min(SOURCE_HEAD_LINES, Math.max(whole, 30))
+  if (!cited.length) return `SOURCE ${file} (${lines.length} lines; lines 1-${head} shown, nothing cites a line in it: read the rest with read_files when you need it)\n${numbered(1, head)}`
   const ranges = cited.map(([start, end]) => [Math.max(1, start - window), Math.min(lines.length, end + window)] as [number, number]).sort((a, b) => a[0] - b[0])
   const merged: [number, number][] = []
   for (const range of ranges) {
@@ -181,14 +199,15 @@ export function sourcePacket(spec: string, files: Map<string, string>, options: 
   const overBudget: string[] = []
   let used = 0
   for (const file of focus) {
-    const block = sourceBlock(file, files.get(file)!, texts, window)
+    const block = sourceBlock(file, files.get(file)!, texts, window, options.wholeLines)
     if (used + block.length > budget) { overBudget.push(`- ${file} (${files.get(file)!.split('\n').length} lines; over the source budget)`); continue }
     parts.push(block)
     used += block.length
   }
   const inlined = new Set(focus)
-  const others = ordered.filter((file) => !inlined.has(file)).map((file) => `- ${file} (${files.get(file)!.split('\n').length} lines)`)
-  const focusNote = focus.length ? `the ${focus.length} file${focus.length === 1 ? '' : 's'} the change touches and their direct tests, whole when short and otherwise in windows of ${window} lines around the cited lines, within ${Math.round(budget / 1000)}KB` : 'no touched file is known yet, so nothing is inlined'
+  const allOthers = ordered.filter((file) => !inlined.has(file)).map((file) => `- ${file} (${files.get(file)!.split('\n').length} lines)`)
+  const others = options.maxOthers !== undefined && allOthers.length > options.maxOthers ? [...allOthers.slice(0, options.maxOthers), `- ... and ${allOthers.length - options.maxOthers} more (search for them)`] : allOthers
+  const focusNote = focus.length ? `the ${focus.length} file${focus.length === 1 ? '' : 's'} the change touches and their direct tests, whole when ${options.wholeLines === undefined ? 'short' : `at most ${options.wholeLines} lines`} and otherwise in windows of ${window} lines around the cited lines, within ${Math.round(budget / 1000)}KB` : 'no touched file is known yet, so nothing is inlined'
   const relevant = producerFacts.filter((fact) => focus.some((file) => fact.startsWith(`${file} `)))
   return [
     `Source packet (budgeted): ${focusNote}. It is not exhaustive: read a caller or a path it leaves out when the work needs it, with read_files in line windows or search.`,

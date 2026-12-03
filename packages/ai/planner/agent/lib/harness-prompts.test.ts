@@ -29,7 +29,7 @@ const CONFIGS: Record<string, Record<string, unknown> | null> = {
   },
 }
 
-const PHASES: PhaseId[] = ['explore-1', 'research', 'planning', 'repair-1']
+const PHASES: PhaseId[] = ['explore-1', 'research', 'planning', 'research-plan', 'repair-1']
 
 const roots: string[] = []
 const cwd = process.cwd()
@@ -61,7 +61,7 @@ async function fixture(config: Record<string, unknown> | null, at: 'repo' | 'roo
         system: 'SYSTEM: the fixed planner system prompt.',
         prompt: 'TASK: the fixed phase prompt.',
         output: output(id),
-        reads: id === 'research' || id === 'planning' ? join(repo, '.work', 'kit-9-cart-limit', 'plan.local', 'outputs', `${id}.reads.json`) : null,
+        reads: id === 'research' || id === 'planning' || id === 'research-plan' ? join(repo, '.work', 'kit-9-cart-limit', 'plan.local', 'outputs', `${id}.reads.json`) : null,
         repo,
         knowledge: [join(repo, '.work', 'kit-9-cart-limit', 'plan.local', 'knowledge', 'common-patterns.md')],
         schema: z.object({ summary: z.string() }),

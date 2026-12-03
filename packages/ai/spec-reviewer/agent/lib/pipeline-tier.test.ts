@@ -65,14 +65,56 @@ describe('the XS critic (NOM-79)', () => {
     expect(attempts).toBe(3)
     expect(result.problems).toContain('Uncovered guideline: REV-001')
   })
-  it('turns on the safety rules when explore flagged a risk, and runs the s lens before the critic', async () => {
+  it('turns on the safety rules when explore flagged a risk, and runs the s lens beside the critic (NOM-79 round 2)', async () => {
     const phases: string[] = []
-    const call: Call = async ({ phase }) => { phases.push(phase); return { ...empty, edits: [], dispositions: [] } }
+    let inFlight = 0
+    let overlapped = false
+    const call: Call = async ({ phase }) => {
+      phases.push(phase)
+      inFlight += 1
+      if (inFlight > 1) overlapped = true
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      inFlight -= 1
+      return { ...empty, edits: [], dispositions: [] }
+    }
     await runPipeline({ spec, guidelines, context: '', uiRequired: true, tier: 's', risks: ['auth'] }, call)
-    // Each seat is sent back and asked for its missing rows (empty checks), but the lens always finishes before the critic starts.
-    expect([...new Set(phases)]).toEqual(['ui', 'critic'])
-    expect(phases.lastIndexOf('ui')).toBeLessThan(phases.indexOf('critic'))
+    expect([...new Set(phases)].sort()).toEqual(['critic', 'ui'])
+    // The first calls of both seats are in flight together: the critic no longer waits for the lens.
+    expect(phases.slice(0, 2).sort()).toEqual(['critic', 'ui'])
+    expect(overlapped).toBe(true)
     expect(assignedRules('critic', guidelines, reviewSeats('s', { uiRequired: true }), { risky: true, uiRequired: true })).toEqual(['REV-001', 'REV-022', 'REV-023', 'REV-024', 'REV-014'])
+  })
+  it('merges the S lens\'s own reconciliation with the critic\'s, prefixing the lens\'s edit ids', async () => {
+    const requests: { phase: string; reconciles?: boolean; attempt?: number; prompt: string }[] = []
+    const call: Call = async ({ phase, reconciles, attempt, prompt }) => {
+      requests.push({ phase, reconciles, attempt, prompt })
+      if (phase === 'ui') return { ...empty, findings: [finding], checks: [{ rule: 'REV-018', evidence: 'kit Link' }], uiEvidence: ['list_components: Link'], edits: [{ id: 'E1', before: 'Pulling down refreshes the list.', after: 'The list shows saved recipes.' }], dispositions: [{ findingId: 'S5-1', status: 'applied', reason: 'fixed', evidence: ['spec F2'], editIds: ['E1'], duplicateOf: null }] }
+      return { ...empty, checks: [{ rule: 'REV-001', evidence: 'x' }, { rule: 'REV-022/023/024', evidence: 'x' }], edits: [{ id: 'E1', before: 'Add a My Recipes entry.', after: 'Add a Saved entry.' }], findings: [{ ...finding, title: 'Label' }], dispositions: [{ findingId: 'C1', status: 'applied', reason: 'label', evidence: ['idea'], editIds: ['E1'], duplicateOf: null }] }
+    }
+    const result = await runPipeline({ spec, guidelines, context: '', uiRequired: true, tier: 's', idea: 'Add a Saved entry.' }, call)
+    expect(requests.map((r) => `${r.phase}:${r.reconciles === true}`).sort()).toEqual(['critic:false', 'ui:true'])
+    expect(requests.find((r) => r.phase === 'ui')!.prompt).toContain('RECONCILE YOUR OWN FINDINGS')
+    expect(requests.find((r) => r.phase === 'critic')!.prompt).toContain('reviews the same draft beside you')
+    expect(result.problems).toEqual([])
+    expect(result.status).toBe('ready')
+    expect(result.synthesis!.edits.map((e) => e.id)).toEqual(['E1', 'ui:E1'])
+    expect(result.candidate).toContain('Add a Saved entry.')
+    expect(result.candidate).toContain('The list shows saved recipes.')
+  })
+  it('asks the critic once to reconcile everything when the parallel reconciliations do not merge', async () => {
+    const attempts: (number | undefined)[] = []
+    const same = { id: 'E1', before: 'Add a My Recipes entry.', after: 'Add a Saved entry.' }
+    const call: Call = async ({ phase, attempt }) => {
+      if (phase === 'critic') attempts.push(attempt)
+      if (phase === 'ui') return { ...empty, findings: [finding], checks: [{ rule: 'REV-018', evidence: 'x' }], uiEvidence: ['list_components'], edits: [same], dispositions: [{ findingId: 'S5-1', status: 'applied', reason: 'x', evidence: ['x'], editIds: ['E1'], duplicateOf: null }] }
+      if (attempt === 4) return { ...empty, edits: [same], dispositions: [{ findingId: 'S5-1', status: 'applied', reason: 'x', evidence: ['x'], editIds: ['E1'], duplicateOf: null }, { findingId: 'C1', status: 'duplicate', reason: 'same', evidence: ['x'], editIds: [], duplicateOf: 'S5-1' }] }
+      return { ...empty, findings: [finding], checks: [{ rule: 'REV-001', evidence: 'x' }, { rule: 'REV-022/023/024', evidence: 'x' }], edits: [same], dispositions: [{ findingId: 'C1', status: 'applied', reason: 'x', evidence: ['x'], editIds: ['E1'], duplicateOf: null }] }
+    }
+    const result = await runPipeline({ spec, guidelines, context: '', uiRequired: true, tier: 's' }, call)
+    // Both seats edit the same passage: the merge is ambiguous, so the critic reconciles every finding (attempt 4).
+    expect(attempts).toEqual([undefined, 4])
+    expect(result.problems).toEqual([])
+    expect(result.candidate).toContain('Add a Saved entry.')
   })
   it('validates the critic\'s checks-only answer (the ask for missing rows) against its schema', () => {
     expect(criticSchema.parse({ ...empty, checks: [{ rule: 'REV-001', evidence: 'x' }] }).dispositions).toEqual([])

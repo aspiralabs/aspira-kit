@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { readFile, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { generateText, stepCountIs, tool, type ModelMessage, type ToolSet } from 'ai'
@@ -8,7 +9,7 @@ import { openDecisions } from '@aspiralabs/ai/common/lib/decisions'
 import { connectReadTools } from '@aspiralabs/ai/common/lib/mcp'
 import { modelTrace } from '@aspiralabs/ai/common/lib/model-trace'
 import { renderPlanBlock } from '@aspiralabs/ai/common/lib/plan-block'
-import { repository, type ExploreArea } from '@aspiralabs/ai/common/lib/repository'
+import { repository, type ExploreArea, type SourcePacketOptions } from '@aspiralabs/ai/common/lib/repository'
 import { mapBriefForRun } from '@aspiralabs/ai/common/lib/codebase-map-run'
 import { runAnalysis } from '@aspiralabs/ai/common/lib/run-analysis'
 import { type RunStatus } from '@aspiralabs/ai/common/lib/run-status'
@@ -98,6 +99,12 @@ export type ContextOptions = {
   facts?: readonly string[]
   /** The repository instructions (AGENTS.md, CLAUDE.md) inline (default), or only named (repair). */
   instructions?: boolean
+  /** --local (NOM-79 round 2): the instructions text to inline instead of the snapshot's, without the files the session already loads. */
+  instructionsText?: string
+  /** --local (NOM-79 round 2): the source budget by tier (LOCAL_SOURCE_BUDGET). */
+  budget?: Pick<SourcePacketOptions, 'budgetBytes' | 'window' | 'wholeLines' | 'maxOthers'>
+  /** XS/S (NOM-79 round 2): each rule by its first line only, the full text named by file. */
+  headlines?: boolean
 }
 
 /** Markdown links in the required guidelines: the topic pages its routing table names, by title and URL. */
@@ -112,15 +119,16 @@ export function linkedGuidelinePages(guidelines: string): string[] {
  * every rule id by name, the topic pages the guidelines link to by name, and the full file's path. A
  * snapshot with no rule ids has nothing to excerpt and is given whole.
  */
-export function guidelinesSection(guidelines: string, rules: readonly string[] | undefined, source: string | undefined): string {
+export function guidelinesSection(guidelines: string, rules: readonly string[] | undefined, source: string | undefined, headlines = false): string {
   const all = requiredRules(guidelines)
   if (!all.length) return `REQUIRED GUIDELINES:\n${guidelines}`
   const wanted = rules === undefined ? all : all.filter((rule) => rules.includes(rule))
-  const excerpt = excerptGuidelines(guidelines, wanted)
+  // XS/S (NOM-79 round 2): one line per rule is enough to tell which apply to a few touched files; the file holds the rest.
+  const excerpt = headlines ? wanted.map((rule) => excerptGuidelines(guidelines, [rule]).split('\n').find((line) => line.trim())?.trim().slice(0, 150) ?? rule).join('\n') : excerptGuidelines(guidelines, wanted)
   const where = source ? `the full file is ${source}` : 'the full file is the required-guidelines snapshot'
   const pages = linkedGuidelinePages(guidelines)
   const pageList = pages.length ? `\n\nGUIDELINE PAGES THE REQUIRED GUIDELINES LINK TO (by name; read one with the guideline read tool when a task depends on it):\n${pages.join('\n')}` : ''
-  return `REQUIRED GUIDELINES (excerpts: the text of the ${wanted.length} of ${all.length} required rules this phase checks; ${where}, open it for the rest and for its routing table):\nRequired rule IDs: ${all.join(', ')}\n\n${excerpt || 'No rule text is needed for this phase.'}${pageList}`
+  return `REQUIRED GUIDELINES (excerpts: the ${headlines ? 'first line' : 'text'} of the ${wanted.length} of ${all.length} required rules this phase checks; ${where}, open it for the rest and for its routing table):\nRequired rule IDs: ${all.join(', ')}\n\n${excerpt || 'No rule text is needed for this phase.'}${pageList}`
 }
 
 /** The files a plan's evidence is about: the spec's blast radius and the given touches. */
@@ -141,11 +149,11 @@ export function planContext(prepared: Pick<PreparedPlan, 'spec' | 'specPath' | '
   // only its index, since research's facts and touch list carry what they need from it; repair gets neither.
   const packet = source === 'none' ? ''
     : source === 'index' ? (prepared.repo.sourcePacketIndex?.(prepared.spec, { focus }) ?? prepared.repo.packetIndex?.(prepared.spec) ?? '')
-      : (prepared.repo.sourcePacket?.(prepared.spec, { focus, ...(opts.facts ? { facts: opts.facts } : {}) }) ?? prepared.repo.packet(prepared.spec))
+      : (prepared.repo.sourcePacket?.(prepared.spec, { focus, ...(opts.facts ? { facts: opts.facts } : {}), ...(opts.budget ?? {}) }) ?? prepared.repo.packet(prepared.spec))
   const instructions = opts.instructions === false
     ? `REPOSITORY INSTRUCTIONS: ${root.length ? `${root.join(' and ')} at the repository root (read them for a convention a fix needs)` : 'the repository has no AGENTS.md or CLAUDE.md at its root'}.`
-    : `REPOSITORY INSTRUCTIONS:\n${rootNote}${prepared.repo.instructions}`
-  return `BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\n${guidelinesSection(prepared.guidelines, opts.rules, prepared.guidelinesPath)}\n\n${instructions}${packet ? `\n\n${packet}` : ''}`
+    : `REPOSITORY INSTRUCTIONS:\n${rootNote}${opts.instructionsText ?? prepared.repo.instructions}`
+  return `BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\n${guidelinesSection(prepared.guidelines, opts.rules, prepared.guidelinesPath, opts.headlines)}\n\n${instructions}${packet ? `\n\n${packet}` : ''}`
 }
 
 /** One explorer's prompt: the shared context and its area, with the packet files under it. */
@@ -270,11 +278,25 @@ export function requiredRules(guidelines: string): string[] {
 /** The rule IDs a check names. A check may name several, as `REV-001/002`. */
 const rulesOf = (check: { rule: string }): string[] => [...check.rule.matchAll(/([A-Z]{2,10})-(\d+(?:\/\d+)*)/g)].flatMap((match) => match[2]!.split('/').map((n) => `${match[1]}-${n}`))
 
-/** Required rule IDs no check names. */
-export function uncoveredRules(guidelines: string, checks: { rule: string }[]): string[] {
-  const covered = new Set(checks.flatMap(rulesOf))
+/** A compact not-applicable group (NOM-79 round 2): one check whose rule starts with `n/a` and names every rule it covers. */
+export const isCompactGroup = (check: { rule: string }): boolean => /^\s*n\/a\b/i.test(check.rule)
+
+/** Whether a tier takes compact checks: XS and S do, M and L (and no tier) need a check per rule as before. */
+export const compactChecksTier = (tier?: SizeTier): boolean => tier === 'xs' || tier === 's'
+
+/**
+ * Required rule IDs no check names. `tier` xs or s: a compact `n/a: REV-002, REV-003, ...` group counts
+ * for every rule it names; on m, l or no tier such a group counts for none of them, so an M/L plan still
+ * needs one reasoned check per rule.
+ */
+export function uncoveredRules(guidelines: string, checks: { rule: string }[], tier?: SizeTier): string[] {
+  const counted = compactChecksTier(tier) ? checks : checks.filter((check) => !isCompactGroup(check))
+  const covered = new Set(counted.flatMap(rulesOf))
   return requiredRules(guidelines).filter((rule) => !covered.has(rule))
 }
+
+/** What an XS/S phase is told about rule checks (NOM-79 round 2): short rows, the rules that do not apply in one group. */
+export const COMPACT_CHECKS = 'Checks are compact on this small change: one check per rule that applies to the touched paths, its evidence in one short line (a path:line, a path#symbol or the rule\'s own words), and ONE check for every rule that does not apply to them: {"rule": "n/a: <every such rule ID, comma-separated>", "evidence": "<one line: why none of them applies to the touched paths>"}. Every required rule ID appears in exactly one check.'
 
 /** The answer to the ask for still-missing rule checks: checks only (KIT-81). */
 export const ruleChecksSchema = planSchema.pick({ checks: true })
@@ -296,11 +318,11 @@ export function withRuleChecks(plan: Plan, checks: Plan['checks'], missing: stri
 /** The problems a correction pass can fix: structural plan errors and required rules no check covers (not on xs, NOM-79). */
 export function planIssues(args: { spec: string; guidelines: string; repo: Pick<PlanRepository, 'files' | 'tracked'>; research: Research | null; plan: Plan; tier?: SizeTier }): string[] {
   const checks = [...(args.research?.checks ?? []), ...args.plan.checks]
-  return [...validatePlan(args.plan, args.spec, args.repo.files, args.repo.tracked, { ...(args.tier ? { tier: args.tier } : {}) }), ...(args.tier === 'xs' ? [] : uncoveredRules(args.guidelines, checks).map((rule) => `Uncovered guideline: ${rule}`))]
+  return [...validatePlan(args.plan, args.spec, args.repo.files, args.repo.tracked, { ...(args.tier ? { tier: args.tier } : {}) }), ...(args.tier === 'xs' ? [] : uncoveredRules(args.guidelines, checks, args.tier).map((rule) => `Uncovered guideline: ${rule}`))]
 }
 
 /** planning-lite's prompt (NOM-79): the spec, repository instructions, the packet index, the compact packet and the spec writer's exploration; no full guidelines, no source packet. */
-export function litePrompt(args: { prepared: Pick<PreparedPlan, 'spec' | 'specPath' | 'guidelines' | 'repo'>; handoff: SpecWriterHandoff; research: Research | null; guidelinesSource: string; answers?: readonly Answer[]; instructions?: string; prefix?: string }): string {
+export function litePrompt(args: { prepared: Pick<PreparedPlan, 'spec' | 'specPath' | 'guidelines' | 'repo'>; handoff: SpecWriterHandoff; research: Research | null; guidelinesSource: string; answers?: readonly Answer[]; instructions?: string; prefix?: string; /** --local (NOM-79 round 2): the repository instructions without what the session already loads. */ repositoryInstructions?: string }): string {
   const { prepared, handoff, research } = args
   const facts = research?.facts ?? handoff.exploration?.facts ?? []
   const touches = [...(handoff.exploration?.touches ?? []), ...(research?.touches ?? []).map((touch) => touch.path)]
@@ -308,7 +330,29 @@ export function litePrompt(args: { prepared: Pick<PreparedPlan, 'spec' | 'specPa
   const index = prepared.repo.packetIndex?.(prepared.spec) ?? ''
   const exploration = handoff.exploration ? `\n\nSPEC WRITER EXPLORATION (beyond the facts above; settled evidence, verify before relying on it):\n${JSON.stringify({ constraints: handoff.exploration.constraints, uiEvidence: handoff.exploration.uiEvidence, touches: handoff.exploration.touches })}` : ''
   const touchList = research?.touches?.length ? `\n\nRESEARCH TOUCHES:\n${JSON.stringify(research.touches)}` : ''
-  return `${args.prefix ?? ''}BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\nREPOSITORY INSTRUCTIONS:\n${prepared.repo.instructions}\n\n${index}\n\n${packet}${exploration}${touchList}${authorDecisionsSection(args.answers ?? [])}\n\n${args.instructions ?? liteInstructions}`
+  return `${args.prefix ?? ''}BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\nREPOSITORY INSTRUCTIONS:\n${args.repositoryInstructions ?? prepared.repo.instructions}\n\n${index}\n\n${packet}${exploration}${touchList}${authorDecisionsSection(args.answers ?? [])}\n\n${args.instructions ?? liteInstructions}`
+}
+
+/** The S planner's one phase (NOM-79 round 2): research and planning in one subagent, its output split by the runner. */
+export const researchPlanSchema = z.object({ research: researchSchema, plan: planSchema })
+export type ResearchPlan = z.infer<typeof researchPlanSchema>
+
+/**
+ * The S planner's combined prompt (NOM-79 round 2): the evidence once (spec, rules, the budgeted source
+ * packet, the spec writer's exploration), then the agent's research instructions and its planning
+ * instructions, answered as one `{ research, plan }` object. Research's touch list and checks are the
+ * plan's starting point, as in the two-phase path; nothing is read twice.
+ */
+export function researchPlanPrompt(args: { context: string; researchInstructions?: string; planningInstructions?: string; factsBlock?: string; exploration?: string; answers?: readonly Answer[]; pages?: GuidelinePage[] }): string {
+  return `${args.context}${args.exploration ?? ''}${guidelinePagesSection(args.pages ?? [])}${authorDecisionsSection(args.answers ?? [])}${args.factsBlock ?? ''}
+
+THIS IS AN S CHANGE: ONE PHASE RESEARCHES AND PLANS. Answer with one object, {"research": ..., "plan": ...}. Do the research first, from the evidence above and only the reads it leaves open, then write the plan from that research without reopening what it already cites. Keep both compact: facts one line each with their citation, the plan's instructions intent only. ${COMPACT_CHECKS} Research's checks stand as the plan's: the plan's checks list only a rule a task changes how it applies (often none).
+
+RESEARCH (the "research" field):
+${args.researchInstructions ?? researchInstructions}
+
+PLAN (the "plan" field; RESEARCH below means your own "research" field):
+${args.planningInstructions ?? planningInstructions}`
 }
 
 /** The MCP tools, with every successful guideline-page read kept in `pages` (once per page) for planning. */
@@ -391,7 +435,7 @@ export function assessPlan(args: { spec: string; guidelines: string; repo: Pick<
   }
   if (catalogMissing) problems.push('UI planning requires a successful list_components MCP read')
   if (args.cancelled) problems.push('Planning cancelled')
-  const uncovered = uncoveredRules(guidelines, [...(research?.checks ?? []), ...(plan?.checks ?? [])])
+  const uncovered = uncoveredRules(guidelines, [...(research?.checks ?? []), ...(plan?.checks ?? [])], args.tier)
   // XS (NOM-79): no guideline coverage check; the rules are recorded as not applicable by tier instead.
   if (args.tier === 'xs') { if (plan && uncovered.length) plan.checks = [...plan.checks, ...tierRuleChecks(uncovered, 'xs')] }
   else for (const rule of uncovered) problems.push(`Uncovered guideline: ${rule}`)

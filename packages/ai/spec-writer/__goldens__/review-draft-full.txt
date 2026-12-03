@@ -4,7 +4,7 @@ You are the `draft` phase of the spec review of the answered spec (the one spec 
 
 - Do not edit, create or delete any file in the repository or in Notion. The only file you write is your output file.
 - This phase works over the idea and the exploration in the task. The material in the task is your evidence and your head start, not a wall: work from it first and do not re-explore the whole repository; when it lacks a fact you need, read it instead of raising a gap. In this session the research tools are: Read, Grep, Glob and non-mutating git commands in the repository at <root>/repo; the Notion MCP read tools (notion-fetch for a page or a database, notion-search to find one by title, notion-query-data-sources for a database's rows); WebFetch and WebSearch for public documentation. Never a write. Cite each read as file:line, a Notion page or database title with the quoted line or row, or a URL with the quoted line. The session records your tool calls.
-- Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/spec.local/outputs/draft.json` that validates against the output schema at the end. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
+- Finish by writing ONE JSON object to `<root>/repo/.work/kit-9-cart-limit/spec.local/outputs/draft.json` with the Write tool, in one call (never a Bash heredoc or echo), that validates against the output schema at the end. No markdown fences and no prose in that file. Then reply with one line: `done`, or what stopped you.
 
 ## System
 
@@ -22,24 +22,5 @@ TASK: the fixed phase prompt.
 ## Output schema
 
 ```json
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "type": "object",
-  "properties": {
-    "spec": {
-      "type": "string",
-      "minLength": 1
-    },
-    "assumptions": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    }
-  },
-  "required": [
-    "spec",
-    "assumptions"
-  ]
-}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"spec":{"type":"string","minLength":1},"assumptions":{"type":"array","items":{"type":"string"}}},"required":["spec","assumptions"]}
 ```

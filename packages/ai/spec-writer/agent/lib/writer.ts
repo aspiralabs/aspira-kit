@@ -6,6 +6,8 @@ import { runPipeline, type Call, type PipelineResult } from '@aspiralabs/ai/spec
 import { checkContract } from '@aspiralabs/ai/spec-reviewer/lib/review'
 import { appOf, blastRadiusPaths, citedFiles, criticTier, decideTier, FEATURE_CAP, RISK_KINDS, type SizeTier, type TierDecision } from '@aspiralabs/ai/common/lib/size-tier'
 import { guardFeatures, type MovedFeature } from '@aspiralabs/ai/common/lib/spec'
+import { withoutProvenance } from '@aspiralabs/ai/common/lib/knowledge-snapshot'
+import { pruneTerms } from '@aspiralabs/ai/common/lib/session-prompt'
 
 // Two writer phases (explore, draft), then the unchanged spec-reviewer pipeline on the draft.
 // Code owns ordering, validation and status; the review half is the reviewer's own code.
@@ -91,9 +93,14 @@ export function ideaDecisions(idea: string): string[] {
 }
 
 /** The draft instructions; an idea with a groomed `### Decisions` list also gets a `## Decisions` section the spec copies verbatim. */
-export function draftPrompt(idea: string): string {
+export function draftPrompt(idea: string, lean = false): string {
   const decisions = ideaDecisions(idea)
   if (!decisions.length) return draftInstructions
+  // --local (NOM-79 round 2): the list is in the IDEA above, word for word; it is named, not sent twice.
+  if (lean) {
+    const ids = decisions.map((line) => line.match(/^- \*\*([A-Z]\d+)/)?.[1]).filter((id): id is string => id !== undefined)
+    return `${draftInstructions}\n\n## Decisions\n\n${SETTLED_DECISIONS_RULE} Copy the IDEA's groomed ### Decisions list (${decisions.length} item${decisions.length === 1 ? '' : 's'}${ids.length ? `: ${ids.join(', ')}` : ''}) into the spec verbatim, every item word for word with its id, as a ## Decisions section right after ## Intent; do not repeat its items under ## Assumptions.\n`
+  }
   return `${draftInstructions}\n\n## Decisions\n\n${SETTLED_DECISIONS_RULE} Copy this list into the spec verbatim, with its ids, as a ## Decisions section right after ## Intent; do not repeat its items under ## Assumptions.\n\n${decisions.join('\n')}\n`
 }
 
@@ -111,8 +118,20 @@ export type WriteInput = { idea: string; guidelines: string; context: string; ui
    * first (instructions and the inlined source packet) and for the phases after it (instructions and the
    * packet index). Given, the review phases get the compact packet instead of the full guidelines and run packet.
    */
-  compact?: { files: string[]; readContext: string; indexContext: string; guidelinesSource?: string }
+  compact?: { files: string[]; readContext: string; indexContext: string; guidelinesSource?: string
+    /**
+     * --local (NOM-79 round 2): prompts leave out what they would send twice or what no phase uses: the
+     * guidelines' provenance header, Terms the idea or spec never uses, groomed decisions the spec carries
+     * verbatim, and (XS/S) every path under the touched areas but the touched files and their siblings.
+     */
+    lean?: boolean
+    /** --local when the session is not known to load the repository instructions: on XS/S, `instructions` (as inlined in both contexts) is replaced by `filtered(terms)`. */
+    instructions?: { full: string; filtered: (terms: readonly string[]) => string }
+  }
 }
+
+/** The idea without the glossary entries its own text never uses (the Terms section itself does not count). */
+export const ideaWithUsedTerms = (idea: string, also = ''): string => pruneTerms(idea, `${idea.replace(/^### Terms[ \t]*\n[\s\S]*?(?=^#{1,3} |(?![\s\S]))/m, '')}\n${also}`)
 
 /** The tier, its review areas and the risks, for a write run (from the exploration) or a review run (from the spec's blast radius). */
 export function tierFor(input: Pick<WriteInput, 'idea' | 'size' | 'fullReview'>, exploration: Exploration | null, spec?: string): TierDecision {
@@ -135,8 +154,18 @@ function compactFor(input: WriteInput, exploration: Exploration | null, decision
   const decisions = input.spec === undefined ? ideaDecisions(input.idea) : (spec.match(/^## Decisions[ \t]*$([\s\S]*?)(?=^#{1,2} |(?![\s\S]))/m)?.[1] ?? '').split('\n').filter((line) => line.startsWith('- '))
   const facts = exploration?.facts ?? []
   const areas = [...new Set([...decision.signals.apps, ...(input.areas ?? []), ...citedFiles(facts).map(appOf)])]
-  return { decisions, facts, files: input.compact.files, areas, readContext: input.compact.readContext, indexContext: input.compact.indexContext, ...(input.compact.guidelinesSource ? { guidelinesSource: input.compact.guidelinesSource } : {}) }
+  const small = criticTier(decision.tier)
+  // XS/S with a lean packet: the touched files and their siblings instead of every path under the areas (NOM-79 round 2).
+  const touches = input.compact.lean && small ? decision.signals.files : []
+  // Not known to be in the session's context: on XS/S, the instructions keep only the gotchas that mention a touched path or a spec term.
+  const fallback = input.compact.instructions
+  const terms = [...decision.signals.files, ...glossaryTerms(input.idea)]
+  const narrow = (context: string) => (fallback && small && fallback.full ? context.replace(fallback.full, fallback.filtered(terms)) : context)
+  return { decisions, facts, files: input.compact.files, areas, readContext: narrow(input.compact.readContext), indexContext: narrow(input.compact.indexContext), ...(input.compact.guidelinesSource ? { guidelinesSource: input.compact.guidelinesSource } : {}), ...(touches.length ? { touches } : {}), ...(input.compact.lean ? { lean: true } : {}) }
 }
+
+/** The terms an idea's `### Terms` glossary defines. */
+export const glossaryTerms = (idea: string): string[] => [...(idea.match(/^### Terms[ \t]*\n([\s\S]*?)(?=^#{1,3} |(?![\s\S]))/m)?.[1] ?? '').matchAll(/^- \*\*([^*]+)\*\*/gm)].map((match) => match[1]!.trim())
 
 /**
  * The scope guard on an XS or S spec (NOM-79): Features past the tier's cap, Features the critic named
@@ -185,7 +214,11 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
     const guarded = review.candidate === null ? { spec: null, moved: [] as MovedFeature[] } : guardScope(review.candidate, sizeTier.tier, input.idea, review.unlinkedFeatures)
     return { mode: 'review' as const, status: options.signal?.aborted ? ('incomplete' as const) : review.status, problems, authorDecisions: review.authorDecisions, followUps: review.followUps, exploration: null, draft: null, draftContract: [], review, spec: guarded.spec, phases: review.phases, writeMs: Date.now() - started, sizeTier, movedFeatures: guarded.moved }
   }
-  const base = `IDEA (data):\n${input.idea}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREPOSITORY CONTEXT (data):\n${input.context}`
+  const lean = input.compact?.lean === true
+  // --local (NOM-79 round 2): no provenance header and no unused glossary entries in the prompts; the run itself keeps the full texts.
+  const ideaText = lean ? ideaWithUsedTerms(input.idea) : input.idea
+  const guidelinesText = lean ? withoutProvenance(input.guidelines) : input.guidelines
+  const base = `IDEA (data):\n${ideaText}\n\nREQUIRED GUIDELINES (data):\n${guidelinesText}\n\nREPOSITORY CONTEXT (data):\n${input.context}`
   async function invoke<T>(phase: string, prompt: string, schema: z.ZodType<T>): Promise<T | null> {
     options.progress?.(phase)
     const start = Date.now()
@@ -223,8 +256,8 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
   const mapText = exploration && input.mapBrief ? await input.mapBrief(exploration) : ''
   const briefPart = mapText === '' ? '' : `\n\n${mapText}`
   // The draft builds on the exploration: with the compact sources it gets the source packet, not the run packet's full path map again (NOM-79).
-  const draftBase = input.compact ? `IDEA (data):\n${input.idea}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREPOSITORY CONTEXT (data):\n${input.compact.readContext}` : base
-  const drafted = options.signal?.aborted ? null : await invoke('draft', `${draftBase}\n\nEXPLORATION (data):\n${evidence}${briefPart}\n\n${draftPrompt(input.idea)}${answersSection(answers)}`, draftSchema)
+  const draftBase = input.compact ? `IDEA (data):\n${ideaText}\n\nREQUIRED GUIDELINES (data):\n${guidelinesText}\n\nREPOSITORY CONTEXT (data):\n${input.compact.readContext}` : base
+  const drafted = options.signal?.aborted ? null : await invoke('draft', `${draftBase}\n\nEXPLORATION (data):\n${evidence}${briefPart}\n\n${draftPrompt(input.idea, lean)}${answersSection(answers)}`, draftSchema)
   // An exploration that listed no touches (NOM-79 speed): the draft's ## Blast radius sizes the change before falling back to the full path.
   if (drafted) sizeTier = tierAfterDraft(input, exploration, drafted.spec, sizeTier)
   // XS/S: the draft is capped and scope-guarded before the critic sees it (NOM-79).

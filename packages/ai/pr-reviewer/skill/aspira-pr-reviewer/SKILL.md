@@ -55,7 +55,7 @@ Pass the same ticket (or source) and options to every call.
 1. **Guidelines.** `local`'s own `load-knowledge` step already built the folder, or `blocked` names what to set; a rare `knowledge` stage names a folder problem to fix by hand. Run `local` again either way, or pass `--knowledge DIR`.
 2. **Seats.** Once the guidelines are in place, `local` prints `stage: "seats"`, `round: 1` and six tasks, plus `packet` (what every prompt starts with) and `target` (the shas under review). For each task, launch one `general-purpose` subagent, model `<task.model>` (KIT-48), with exactly this message, with the task's paths filled in:
 
-   `Read <prompt> in full and follow it exactly. Write your JSON result to <output>. Reply with one line.`
+   `Read <prompt> with the Read tool (not cat or another Bash command) and follow it exactly. Write your JSON result to <output> with the Write tool. Reply with one line.`
 
    Launch all six seat tasks **in one message**, as six parallel subagents, and wait for all six. The prompt file says how a session turn maps the agent's tools: `read_files` is the Read tool over each listed path, `read_diff` is the `diff --git` section of each listed path in the work directory's `pr.patch`, `search` is Grep with two lines of context.
 3. **Quinn.** Run `local` again. It prints `stage: "verifier"` and one task. Launch one subagent the same way.

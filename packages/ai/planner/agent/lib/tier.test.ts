@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
-import { files, spec } from './fixtures.test-helper.ts'
+import { files, spec, validPlan } from './fixtures.test-helper.ts'
 import { runLocal, type LocalResult } from './local.ts'
 import { litePlanSchema, litePlanToPlan, validatePlan } from './plan.ts'
-import { assessPlan, ticketFolderFor } from './runner.ts'
+import { assessPlan, planIssues, ticketFolderFor, uncoveredRules } from './runner.ts'
 import { planTier, planningRuleIds, repairRoundsFor, specWriterHandoff } from './tier.ts'
 import { writeSnapshot } from './snapshot.test-helper.ts'
 
@@ -85,8 +85,8 @@ describe('the spec writer\'s exploration in --no-ticket layouts (NOM-79 speed)',
   })
 })
 
-describe('--local on an S spec with the spec writer\'s exploration (NOM-79 speed)', () => {
-  it('skips the planner\'s explorers, researches from that exploration, and plans with a budgeted context', async () => {
+describe('--local on an S spec with the spec writer\'s exploration (NOM-79 speed, round 2)', () => {
+  it('skips the planner\'s explorers and runs ONE combined research-plan phase on opus, exported ready with no correction pass', async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'planner-s-')))
     const repo = await gitRepo(dir)
     // Two areas in the spec: without the handoff the planner would run two explorers.
@@ -99,17 +99,53 @@ describe('--local on an S spec with the spec writer\'s exploration (NOM-79 speed
     const args = { specPath: join(dir, 'spec.md'), repoPath: repo, outputDir: join(dir, 'out', 'plan.review'), guidelinesPath: snapshot }
     const first: LocalResult = await runLocal(args, { env: {} })
     if (!first.pending) throw new Error('expected a stage')
-    expect(first.stage).toBe('research')
+    expect(first.stage).toBe('planning')
+    expect(first.tasks).toMatchObject([{ id: 'research-plan', schema: 'researchPlanSchema', model: 'opus' }])
+    expect(first.tasks[0]!.agentPrompt).toContain('with the Read tool in one call (not cat')
     const prompt = await readFile(first.tasks[0]!.prompt, 'utf8')
     expect(prompt).toContain('SPEC WRITER EXPLORATION (settled evidence')
     expect(prompt).toContain('save is a stub (src/items.ts:1)')
+    expect(prompt).toContain('THIS IS AN S CHANGE: ONE PHASE RESEARCHES AND PLANS')
+    expect(prompt).toContain('"n/a: <every such rule ID')
+    expect(prompt).toContain('with the Write tool, in one call (never a Bash heredoc')
     expect(prompt).not.toContain('EXPLORER FINDINGS (settled')
+    // The evidence is in the prompt once: one source packet, one copy of the spec.
+    expect(prompt.split('Source packet (budgeted)').length).toBe(2)
+    // One combined answer, with the compact n/a group for the rules that do not apply.
+    const research = { facts: ['save is a stub (src/items.ts:1)'], checks: [{ rule: 'n/a: REV-001', evidence: 'no rule applies to src/items.ts' }], gaps: [], decisions: [] }
+    await writeFile(first.tasks[0]!.output, JSON.stringify({ research, plan: validPlan() }))
+    await writeFile(first.tasks[0]!.reads!, '[]')
+    const done = await runLocal(args, { env: {} })
+    if (done.pending) throw new Error(`expected export, got ${done.tasks.map((task) => task.id).join(', ')}`)
+    expect(done.problems).toEqual([])
+    expect(done.status).toBe('ready')
+    const analysis = await readFile(join(done.dir, 'run-analysis.md'), 'utf8')
+    expect(analysis).toContain('| research-plan | completed |')
+    expect(analysis).not.toContain('repair-1')
     // Without the handoff, the same spec explores first.
     const other = join(dir, 'alone')
     await mkdir(other)
     await writeFile(join(other, 'spec.md'), sSpec)
     const explored: LocalResult = await runLocal({ ...args, specPath: join(other, 'spec.md'), outputDir: join(dir, 'out2', 'plan.review') }, { env: {} })
     expect(explored.pending && explored.stage).toBe('explore')
+  })
+})
+
+describe('compact rule checks (NOM-79 round 2)', () => {
+  const guidelines = 'REV-001 Inspect\nREV-002 Paths\nTEST-001 Tests first'
+  const checks = [{ rule: 'TEST-001', evidence: 'tests/items.test.ts' }, { rule: 'n/a: REV-001, REV-002', evidence: 'no rule applies to src/items.ts' }]
+  it('counts an n/a group for every rule it names on XS and S', () => {
+    expect(uncoveredRules(guidelines, checks, 'xs')).toEqual([])
+    expect(uncoveredRules(guidelines, checks, 's')).toEqual([])
+    expect(planIssues({ spec, guidelines, repo: { files, tracked: new Set(files.keys()) }, research: { facts: [], checks, gaps: [], decisions: [] }, plan: { ...validPlan(), checks: [] }, tier: 's' })).toEqual([])
+  })
+  it('counts it for none of them on M, L and without a tier: one reasoned check per rule, as before', () => {
+    for (const tier of ['m', 'l', undefined] as const) expect(uncoveredRules(guidelines, checks, tier)).toEqual(['REV-001', 'REV-002'])
+    expect(planIssues({ spec, guidelines, repo: { files, tracked: new Set(files.keys()) }, research: { facts: [], checks, gaps: [], decisions: [] }, plan: { ...validPlan(), checks: [] }, tier: 'm' })).toEqual(['Uncovered guideline: REV-001', 'Uncovered guideline: REV-002'])
+    // A grouped row that does not start with n/a is read as before on every tier.
+    expect(uncoveredRules(guidelines, [{ rule: 'REV-001/002' }, { rule: 'TEST-001' }], 'm')).toEqual([])
+    const plan = { ...validPlan(), checks: [] }
+    expect(assessPlan({ spec, guidelines, repo: { gaps: [], files, tracked: new Set(files.keys()) }, research: { facts: [], checks, gaps: [], decisions: [] }, plan, phaseErrors: [], uiRequired: false, reads: [], cancelled: false, tier: 'l' }).problems).toEqual(['Uncovered guideline: REV-001', 'Uncovered guideline: REV-002'])
   })
 })
 

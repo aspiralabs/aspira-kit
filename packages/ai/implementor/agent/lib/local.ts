@@ -8,6 +8,7 @@
 // Nothing in this file restates their rules.
 
 import { excerptGuidelines } from '@aspiralabs/ai/common/lib/packet'
+import { autoLoadedInstructions, sessionCwd } from '@aspiralabs/ai/common/lib/session-prompt'
 import { extendFilesFor } from '@aspiralabs/ai/common/lib/aspira-config'
 import { execFile } from 'node:child_process'
 import { RESEARCH_RULE, sessionResearchTools } from '@aspiralabs/ai/common/lib/research-rule'
@@ -448,13 +449,16 @@ function workerPrompt(args: { id: string; output: string; files: AgentFiles; val
  * directory, constraints.md, and the knowledge pages. A lane whose rules name ids (NOM-79 speed) gets those
  * rules' text in its brief instead, so `knowledge` is then only REQUIRED.md's path, not every topic page.
  */
-function readInFull(repo: string, scope: string[], knowledge: { path: string }[]): string[] {
+function readInFull(repo: string, scope: string[], knowledge: { path: string }[], cwd: string = sessionCwd()): string[] {
   const dirs = new Set<string>([''])
   for (const path of scope) {
     const parts = path.split('/').slice(0, -1)
     for (let i = 1; i <= parts.length; i += 1) dirs.add(parts.slice(0, i).join('/'))
   }
-  const project = [...dirs].flatMap((dir) => ['AGENTS.md', 'CLAUDE.md'].map((name) => join(repo, dir, name))).filter((file) => existsSync(file))
+  // NOM-79 round 2: a file the session already loads into every subagent (CLAUDE.md and its @imports, when it works in this repository) is not read again.
+  const onDisk = { has: (path: string) => existsSync(join(repo, path)), get: (path: string) => (existsSync(join(repo, path)) ? readFileSync(join(repo, path), 'utf8') : undefined) }
+  const loaded = autoLoadedInstructions(onDisk, repo, cwd)
+  const project = [...dirs].flatMap((dir) => ['AGENTS.md', 'CLAUDE.md'].map((name) => (dir ? `${dir}/${name}` : name))).filter((path) => !loaded.has(path)).map((path) => join(repo, path)).filter((file) => existsSync(file))
   const constraints = join(repo, 'node_modules/@aspiralabs/config/agent/constraints.md')
   return [...project, ...(existsSync(constraints) ? [constraints] : []), ...knowledge.map((file) => file.path).filter((file) => basename(file) !== 'INDEX.md')]
 }
