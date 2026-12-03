@@ -191,10 +191,10 @@ check_parent_run() {
 }
 # The ticket argument (F1 of the ticket flow): a board ID such as NOM-4, a Notion page URL, nothing
 # (the one folder under .work/ that holds a ticket.md), or a spec path with --no-ticket. Sets
-# POSITIONAL, NO_TICKET, FORCE_PULL, VERIFY, GUIDELINES, REPO, OUT, FINISH, TAKE_RECOMMENDED, PARENT_RUN,
+# POSITIONAL, NO_TICKET, FORCE_PULL, VERIFY, GUIDELINES, REPO, OUT, FINISH, TAKE_RECOMMENDED, SIZE, FULL_REVIEW, PARENT_RUN,
 # ATTACH (the --local verify step's telemetry attach result) and, with --no-ticket, SPEC.
 parse() {
-  LOCAL_FLAG="" CLOUD_FLAG="" POSITIONAL="" NO_TICKET="" FORCE_PULL="" VERIFY="" GUIDELINES="" PACKET="" REPO="" OUT="" FINISH="" TAKE_RECOMMENDED="" SPEC="" PARENT_RUN="" ATTACH="" T_RUN_ID="" T_RUN_STARTED=""
+  LOCAL_FLAG="" CLOUD_FLAG="" POSITIONAL="" NO_TICKET="" FORCE_PULL="" VERIFY="" GUIDELINES="" PACKET="" REPO="" OUT="" FINISH="" TAKE_RECOMMENDED="" SIZE="" FULL_REVIEW="" SPEC="" PARENT_RUN="" ATTACH="" T_RUN_ID="" T_RUN_STARTED=""
   while [ $# -gt 0 ]; do
     case $1 in
       --no-ticket) NO_TICKET=1; shift ;;
@@ -206,6 +206,8 @@ parse() {
       --output) [ $# -ge 2 ] || die "--output needs a path"; OUT=$2; shift 2 ;;
       --finish) FINISH=1; shift ;;
       --take-recommended) TAKE_RECOMMENDED=1; shift ;;
+      --size) [ $# -ge 2 ] || die "--size needs xs, s, m or l"; case $2 in xs|s|m|l|XS|S|M|L) SIZE=$2 ;; *) die "--size takes xs, s, m or l, not $2" ;; esac; shift 2 ;;
+      --full-review) FULL_REVIEW=1; shift ;;
       --parent-run) [ $# -ge 2 ] || die "--parent-run needs <run-id>:<nonce>"; PARENT_RUN=$2; shift 2 ;;
       --local) LOCAL_FLAG=1; shift ;;
       --cloud) CLOUD_FLAG=1; shift ;;
@@ -255,6 +257,7 @@ cmd_start() {
   parse "$@"
   [ -z "$LOCAL_FLAG" ] || die "--local runs in this session: use the local command, not start"
   [ -z "$FINISH$VERIFY$TAKE_RECOMMENDED$ATTACH" ] || die "--finish, --verify, --take-recommended and --attach are for local"
+  [ -z "$SIZE$FULL_REVIEW" ] || die "--size and --full-review only apply to local"
   local run prompt eve="" folder="" spec
   resolve_agent
   node_args
@@ -329,6 +332,8 @@ cmd_local() {
   [ -z "$PARENT_RUN" ] || args+=(--parent-run "$PARENT_RUN")
   [ -z "$ATTACH" ] || args+=(--attach "$ATTACH")
   [ -z "$TAKE_RECOMMENDED" ] || args+=(--take-recommended)
+  [ -z "$SIZE" ] || args+=(--size "$SIZE")
+  [ -z "$FULL_REVIEW" ] || args+=(--full-review)
   resolve_agent
   agent_node scripts/local.ts "${args[@]}"
 }
@@ -381,5 +386,5 @@ case ${1:-} in
   wait|watch) shift; cmd_wait "$@" ;;
   local) shift; cmd_local "$@" ;;
   load-knowledge) shift; cmd_load_knowledge "$@" ;;
-  *) die "usage: planner.sh start [TICKET | SPEC --no-ticket] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--parent-run RUN:NONCE] | status RUN | wait RUN [--max SECONDS] | local [TICKET | SPEC --no-ticket] [--force-pull] [--verify] [--guidelines FILE] [--repo DIR] [--output DIR] [--finish] [--take-recommended] [--parent-run RUN:NONCE] [--attach JSON] | load-knowledge --out DIR" ;;
+  *) die "usage: planner.sh start [TICKET | SPEC --no-ticket] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--parent-run RUN:NONCE] | status RUN | wait RUN [--max SECONDS] | local [TICKET | SPEC --no-ticket] [--force-pull] [--verify] [--guidelines FILE] [--repo DIR] [--output DIR] [--finish] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE] [--attach JSON] | load-knowledge --out DIR" ;;
 esac

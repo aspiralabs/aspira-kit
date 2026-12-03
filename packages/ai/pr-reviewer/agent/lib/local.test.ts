@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import { writeKnowledgeFolder, type WalkResult } from '@aspiralabs/ai/common/lib/knowledge-walk'
@@ -284,7 +284,8 @@ describe('runLocal, local repository', () => {
       expect(text.startsWith(`${fullPrompt(pr, persona, openingPrompt(task.agent === 'quinn' ? 'ava' : task.agent, pr))}\n\n---\n\n# pr-reviewer --local: ${task.id}`)).toBe(true)
       expect(text).toContain(`# ${task.agent[0]!.toUpperCase()}${task.agent.slice(1)}\n`)
       expect(text).toContain(task.output)
-      expect(text).not.toContain('/workspace/')
+      // The sandbox's /workspace/ paths are mapped away; a kit checkout that itself lives under /workspace/ is not a sandbox path.
+      expect(text.replaceAll(resolve(PACKAGE_DIR, '..', '..', '..'), '<checkout>')).not.toContain('/workspace/')
       expect(text).toContain(`Required reading is ${join(work, 'knowledge', 'REQUIRED.md')}`)
       expect(text.startsWith('# Review packet: ')).toBe(true)
       expect(text).toContain('read_files is the Read tool over each path listed')

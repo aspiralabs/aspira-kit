@@ -15,7 +15,7 @@ import { isStep, STEPS } from '#build-feature/route.ts'
 import type { PhaseRecord, RunState, StepRecord, Usage } from '#build-feature/run-state.ts'
 
 /** The parts of a run state the tree is built from (the Build Summary's state carries at least these). */
-export type TelemetryState = Pick<RunState, 'runs' | 'steps'>
+export type TelemetryState = Pick<RunState, 'runs' | 'steps'> & Partial<Pick<RunState, 'sizeTier'>>
 
 /** An interval in epoch milliseconds. */
 export type Interval = { start: number; end: number }
@@ -216,7 +216,9 @@ export function runSpans(state: TelemetryState, runId: string, end: string, stat
       children: (segmentFixes[index] ?? []).map((fix) => fixSpan(fix, segment)),
     })),
   }
-  const root: SpanInput = { name: 'build-feature', kind: 'build-feature', start: interval.start, end: interval.end, ...(status === undefined ? {} : { status }), children: [...steps, orchestration] }
+  // NOM-79: the size tier the run's spec writer or planner computed, from the closed set.
+  const tier = state.sizeTier?.tier
+  const root: SpanInput = { name: 'build-feature', kind: 'build-feature', start: interval.start, end: interval.end, ...(status === undefined ? {} : { status }), ...(tier === undefined ? {} : { attributes: { 'aspira.size_tier': tier } }), children: [...steps, orchestration] }
   return { root, steps, orchestration, orchestrationMs }
 }
 

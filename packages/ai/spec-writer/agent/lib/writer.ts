@@ -4,6 +4,8 @@ import { SETTLED_DECISIONS_RULE, normalizeQuestion, parseDecisionsList, type Ans
 import { markedDecisions } from '@aspiralabs/ai/common/lib/groom-record'
 import { runPipeline, type Call, type PipelineResult } from '@aspiralabs/ai/spec-reviewer/lib/pipeline'
 import { checkContract } from '@aspiralabs/ai/spec-reviewer/lib/review'
+import { appOf, blastRadiusPaths, citedFiles, criticTier, decideTier, FEATURE_CAP, type SizeTier, type TierDecision } from '@aspiralabs/ai/common/lib/size-tier'
+import { guardFeatures, type MovedFeature } from '@aspiralabs/ai/common/lib/spec'
 
 // Two writer phases (explore, draft), then the unchanged spec-reviewer pipeline on the draft.
 // Code owns ordering, validation and status; the review half is the reviewer's own code.
@@ -14,6 +16,8 @@ export const exploreSchema = z.object({
   questions: z.array(z.object({ question: z.string().min(1), options: z.array(z.string().min(1)), evidence: z.array(z.string()) })),
   uiEvidence: z.array(z.string()),
   gaps: z.array(z.string()),
+  /** The repo-relative files the change will create or modify (NOM-79): what the size tier is read from. Optional so older traces and in-flight runs still parse; the prompt asks for it, and the draft's blast radius covers its absence. */
+  touches: z.array(z.string()).optional(),
 })
 export type Exploration = z.infer<typeof exploreSchema>
 export const draftSchema = z.object({ spec: z.string().min(1), assumptions: z.array(z.string()) })
@@ -55,6 +59,7 @@ export function mergeExplorations(parts: readonly Exploration[]): Exploration {
     questions: unique(parts.flatMap((part) => part.questions)),
     uiEvidence: unique(parts.flatMap((part) => part.uiEvidence)),
     gaps: unique(parts.flatMap((part) => part.gaps)),
+    ...(parts.some((part) => part.touches !== undefined) ? { touches: unique(parts.flatMap((part) => part.touches ?? [])) } : {}),
   }
 }
 
@@ -69,7 +74,7 @@ An idea groomed before writing carries the author's decisions as a ### Decisions
 
 ${RESEARCH_RULE}`
 
-export const explorePrompt = `Explore the repository for this idea before a spec is drafted. Establish, with file:line evidence: where the idea lands (modules, routes, components, services); the current behavior it changes and how that behavior is produced today; the data models, schemas and state it reads or writes; every consumer and caller of what it changes; sibling features that set the pattern to follow; the auth, permission and tenancy rules that apply; the guideline rules that constrain it; and, for UI ideas, the Aspira UI components that fit (record each catalog read in uiEvidence). Facts are observations, each with its source. Constraints are rules the spec must respect, each with its source. Questions are product choices the idea does not answer, each with concrete options and the evidence that makes it a real choice. Use gaps only for evidence you could not obtain, not for future code that does not exist yet. Batch reads and searches. Return compact facts, not an essay. ${SETTLED_DECISIONS_RULE} An idea's ### Decisions list becomes that section, so none of its items is a question here.`
+export const explorePrompt = `Explore the repository for this idea before a spec is drafted. Establish, with file:line evidence: where the idea lands (modules, routes, components, services); the current behavior it changes and how that behavior is produced today; the data models, schemas and state it reads or writes; every consumer and caller of what it changes; sibling features that set the pattern to follow; the auth, permission and tenancy rules that apply; the guideline rules that constrain it; and, for UI ideas, the Aspira UI components that fit (record each catalog read in uiEvidence). Facts are observations, each with its source. Constraints are rules the spec must respect, each with its source. Questions are product choices the idea does not answer, each with concrete options and the evidence that makes it a real choice. Use gaps only for evidence you could not obtain, not for future code that does not exist yet. touches is required: list every repo-relative file the change will create or modify (full paths, as the repository names them), and nothing it only reads; the run sizes the review and the plan from it, and an empty list sends the change down the full path. Batch reads and searches. Return compact facts, not an essay. ${SETTLED_DECISIONS_RULE} An idea's ### Decisions list becomes that section, so none of its items is a question here.`
 
 const draftInstructions = `Write the complete initial spec for the idea, as markdown in the spec field. Ground it in the exploration: name the real paths, symbols, data and consumers it touches; never invent files or APIs; mark what is new as new. Use these sections in this order: "# <feature title>", ## Intent, ## Approach, ## Constraints, ## Acceptance criteria with ### Features, ## Assumptions, ## Out of scope, ## Blast radius. Features are unchecked "- [ ] F1: ..." items, numbered from F1, each an observable and falsifiable business outcome or constraint, one top-level bullet per feature (detail may go in indented bullets beneath it; never a top-level bullet without an F-number); together they cover every part of the idea, including the relevant permission, failure, empty and edge cases. Do not write a technical Tests checklist; the planner owns it. Assumptions list every product choice the draft makes that the idea did not state and every open question from the exploration, each with the choice taken and the alternatives; reviewers turn the ones that matter into author decisions. Keep the idea's scope; anything beyond it goes to Out of scope. Also return the assumptions as a list in the assumptions field. In ## Blast radius, give each kept path repo-relative in full and list the files you excluded in an "Excluded:" sub-list.`
 
@@ -95,7 +100,50 @@ export function draftPrompt(idea: string): string {
  * the author's answers, instead of exploring and drafting; the one spec step reruns this way from
  * In Review: Spec.
  */
-export type WriteInput = { idea: string; guidelines: string; context: string; uiRequired: boolean; answers?: Answer[]; spec?: string; /** The areas explored in parallel (KIT-48); empty or absent: one explorer. */ areas?: string[]; /** KIT-70: called once after explore with the exploration; returns the codebase map brief text, or empty when the map is not used. */ mapBrief?: (exploration: Exploration) => Promise<string> }
+export type WriteInput = { idea: string; guidelines: string; context: string; uiRequired: boolean; answers?: Answer[]; spec?: string; /** The areas explored in parallel (KIT-48); empty or absent: one explorer. */ areas?: string[]; /** KIT-70: called once after explore with the exploration; returns the codebase map brief text, or empty when the map is not used. */ mapBrief?: (exploration: Exploration) => Promise<string>
+  /** --size (NOM-79): the tier the human set; never below m on a risky change. */ size?: SizeTier
+  /** --full-review (NOM-79): the full review path whatever the tier. */ fullReview?: boolean
+  /**
+   * The compact packet's sources (NOM-79): every repository path, the context for the phase that reads
+   * first (instructions and the inlined source packet) and for the phases after it (instructions and the
+   * packet index). Given, the review phases get the compact packet instead of the full guidelines and run packet.
+   */
+  compact?: { files: string[]; readContext: string; indexContext: string; guidelinesSource?: string }
+}
+
+/** The tier, its review areas and the risks, for a write run (from the exploration) or a review run (from the spec's blast radius). */
+export function tierFor(input: Pick<WriteInput, 'idea' | 'size' | 'fullReview'>, exploration: Exploration | null, spec?: string): TierDecision {
+  if (spec !== undefined) return decideTier({ touches: blastRadiusPaths(spec) }, spec, input.size ?? null, input.fullReview ?? false)
+  return decideTier(exploration, input.idea, input.size ?? null, input.fullReview ?? false)
+}
+
+/** The tier once the draft exists: the exploration's when it listed touches, else the draft's `## Blast radius` paths, else the full path (l). */
+export function tierAfterDraft(input: Pick<WriteInput, 'idea' | 'size' | 'fullReview'>, exploration: Exploration | null, draft: string, current: TierDecision): TierDecision {
+  if (current.signals.filesFrom !== 'none') return current
+  const paths = blastRadiusPaths(draft)
+  if (!paths.length) return current
+  const decision = decideTier({ ...(exploration ?? {}), touches: paths }, input.idea, input.size ?? null, input.fullReview ?? false)
+  return { ...decision, reasons: [`no touches from explore: sized from the draft's blast radius`, ...decision.reasons] }
+}
+
+/** The compact packet's own fields for the review (NOM-79): groomed decisions, explore facts and the touched areas. */
+function compactFor(input: WriteInput, exploration: Exploration | null, decision: TierDecision, spec: string) {
+  if (!input.compact) return undefined
+  const decisions = input.spec === undefined ? ideaDecisions(input.idea) : (spec.match(/^## Decisions[ \t]*$([\s\S]*?)(?=^#{1,2} |(?![\s\S]))/m)?.[1] ?? '').split('\n').filter((line) => line.startsWith('- '))
+  const facts = exploration?.facts ?? []
+  const areas = [...new Set([...decision.signals.apps, ...(input.areas ?? []), ...citedFiles(facts).map(appOf)])]
+  return { decisions, facts, files: input.compact.files, areas, readContext: input.compact.readContext, indexContext: input.compact.indexContext, ...(input.compact.guidelinesSource ? { guidelinesSource: input.compact.guidelinesSource } : {}) }
+}
+
+/**
+ * The scope guard on an XS or S spec (NOM-79): Features past the tier's cap, Features the critic named
+ * unlinked, and, for a groomed idea, Features with nothing in common with it move under
+ * `## Skipped / Follow-ups`. m and l specs pass through unchanged.
+ */
+export function guardScope(spec: string, tier: SizeTier, idea: string, unlinked: readonly string[] = []): { spec: string; moved: MovedFeature[] } {
+  if (!criticTier(tier)) return { spec, moved: [] }
+  return guardFeatures(spec, { cap: FEATURE_CAP[tier], unlinked, reference: ideaDecisions(idea).length ? idea : null })
+}
 
 /** The author's answers from the previous run, as the draft prompt states them: settled, never asked again (SCOOP-8). */
 export const answersSection = (answers: readonly Answer[]): string =>
@@ -120,15 +168,19 @@ export function settleAnswers(spec: string, answers: readonly Answer[]): string 
   return `${spec.slice(0, section.index!)}${section[0].replace(/\s*$/, '')}\n${lines.join('\n')}\n\n${spec.slice(end).replace(/^\s*/, '')}`
 }
 
+const withCompact = <T>(compact: T | undefined): { compact?: T } => (compact === undefined ? {} : { compact })
+
 export async function writePipeline(input: WriteInput, call: Call, options: { signal?: AbortSignal; progress?: (phase: string) => void } = {}) {
   const started = Date.now()
   const problems: string[] = []
   const phases: { phase: string; ms: number; error: string | null }[] = []
   if (input.spec !== undefined) {
     // Review mode: the one specialist review round on the answered spec, nothing written anew.
-    const review = await runPipeline({ spec: input.spec, guidelines: input.guidelines, context: input.context, uiRequired: input.uiRequired || uiPattern.test(input.spec), ...(input.answers === undefined ? {} : { answers: input.answers }) }, call, options)
+    const sizeTier = tierFor(input, null, input.spec)
+    const review = await runPipeline({ spec: input.spec, guidelines: input.guidelines, context: input.context, uiRequired: input.uiRequired || uiPattern.test(input.spec), tier: sizeTier.tier, risks: [...new Set(sizeTier.signals.risks.map((risk) => risk.kind))], idea: input.idea, ...withCompact(compactFor(input, null, sizeTier, input.spec)), ...(input.answers === undefined ? {} : { answers: input.answers }) }, call, options)
     const problems = [...review.problems, ...(options.signal?.aborted ? ['Review cancelled'] : [])]
-    return { mode: 'review' as const, status: options.signal?.aborted ? ('incomplete' as const) : review.status, problems, authorDecisions: review.authorDecisions, exploration: null, draft: null, draftContract: [], review, spec: review.candidate, phases: review.phases, writeMs: Date.now() - started }
+    const guarded = review.candidate === null ? { spec: null, moved: [] as MovedFeature[] } : guardScope(review.candidate, sizeTier.tier, input.idea, review.unlinkedFeatures)
+    return { mode: 'review' as const, status: options.signal?.aborted ? ('incomplete' as const) : review.status, problems, authorDecisions: review.authorDecisions, followUps: review.followUps, exploration: null, draft: null, draftContract: [], review, spec: guarded.spec, phases: review.phases, writeMs: Date.now() - started, sizeTier, movedFeatures: guarded.moved }
   }
   const base = `IDEA (data):\n${input.idea}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREPOSITORY CONTEXT (data):\n${input.context}`
   async function invoke<T>(phase: string, prompt: string, schema: z.ZodType<T>): Promise<T | null> {
@@ -161,28 +213,42 @@ export async function writePipeline(input: WriteInput, call: Call, options: { si
     ? await Promise.all(areas.map((area) => invoke(explorePhase(area), `${base}\n\n${explorePrompt}\n\nYOUR AREA: ${area}. Explore only the files under it; another explorer covers each other area, and the drafts are merged. Facts outside your area belong to the explorer that owns it, except a caller or consumer of your area's code, which you name with its path.`, exploreSchema))).then((parts) => (parts.some((part) => part !== null) ? mergeExplorations(parts.filter((part): part is Exploration => part !== null)) : null))
     : await invoke('explore', `${base}\n\n${explorePrompt}`, exploreSchema)
   // A failed exploration still lets the draft run from the idea and source packet; the run stays incomplete.
+  // The size tier (NOM-79): read from the exploration by code, no model call; see tierAfterDraft for the fallback.
+  let sizeTier = tierFor(input, exploration)
   const evidence = exploration ? JSON.stringify(exploration) : 'Exploration failed. Work from the idea and the source packet only, and list what you could not verify under Assumptions.'
   const answers = input.answers ?? []
   const mapText = exploration && input.mapBrief ? await input.mapBrief(exploration) : ''
   const briefPart = mapText === '' ? '' : `\n\n${mapText}`
-  const drafted = options.signal?.aborted ? null : await invoke('draft', `${base}\n\nEXPLORATION (data):\n${evidence}${briefPart}\n\n${draftPrompt(input.idea)}${answersSection(answers)}`, draftSchema)
-  const draft = drafted && { ...drafted, spec: settleAnswers(drafted.spec, answers) }
+  // The draft builds on the exploration: with the compact sources it gets the source packet, not the run packet's full path map again (NOM-79).
+  const draftBase = input.compact ? `IDEA (data):\n${input.idea}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREPOSITORY CONTEXT (data):\n${input.compact.readContext}` : base
+  const drafted = options.signal?.aborted ? null : await invoke('draft', `${draftBase}\n\nEXPLORATION (data):\n${evidence}${briefPart}\n\n${draftPrompt(input.idea)}${answersSection(answers)}`, draftSchema)
+  // An exploration that listed no touches (NOM-79 speed): the draft's ## Blast radius sizes the change before falling back to the full path.
+  if (drafted) sizeTier = tierAfterDraft(input, exploration, drafted.spec, sizeTier)
+  // XS/S: the draft is capped and scope-guarded before the critic sees it (NOM-79).
+  const draftGuard = drafted ? guardScope(settleAnswers(drafted.spec, answers), sizeTier.tier, input.idea) : null
+  const draft = drafted && draftGuard && { ...drafted, spec: draftGuard.spec }
   const draftContract = draft ? checkContract(draft.spec) : []
   let review: PipelineResult | null = null
   if (draft && !options.signal?.aborted) {
     const context = `${input.context}\n\nWRITER EXPLORATION (gathered while drafting; verify before relying on it):\n${evidence}${briefPart}`
+    // With the compact packet the exploration's facts are in the packet; the rest of it rides on the context.
+    const rest = exploration ? JSON.stringify({ constraints: exploration.constraints, questions: exploration.questions, uiEvidence: exploration.uiEvidence, gaps: exploration.gaps, touches: exploration.touches ?? [] }) : evidence
+    const compact = compactFor(input, exploration, sizeTier, draft.spec)
+    const compactInput = compact && { ...compact, readContext: `${compact.readContext}\n\nWRITER EXPLORATION (beyond the facts in the compact packet; verify before relying on it):\n${rest}${briefPart}`, indexContext: `${compact.indexContext}\n\nWRITER EXPLORATION (beyond the facts in the compact packet; verify before relying on it):\n${rest}${briefPart}` }
     // The reviewer's synthesis prompt carries no repository context, so the brief is appended to it here (the library stays untouched).
     const reviewCall: Call = briefPart === '' ? call : (request) => call(request.phase === 'synthesis' ? { ...request, prompt: `${request.prompt}${briefPart}` } : request)
-    review = await runPipeline({ spec: draft.spec, guidelines: input.guidelines, context, uiRequired: input.uiRequired || uiPattern.test(draft.spec), ...(input.answers === undefined ? {} : { answers: input.answers }) }, reviewCall, options)
+    review = await runPipeline({ spec: draft.spec, guidelines: input.guidelines, context, uiRequired: input.uiRequired || uiPattern.test(draft.spec), tier: sizeTier.tier, risks: [...new Set(sizeTier.signals.risks.map((risk) => risk.kind))], idea: input.idea, ...withCompact(compactInput), ...(input.answers === undefined ? {} : { answers: input.answers }) }, reviewCall, options)
   }
   if (!draft) problems.push('No draft was written, so the review did not run')
   if (options.signal?.aborted && !review) problems.push('Writing cancelled')
   const allProblems = [...problems, ...(review?.problems ?? [])]
   const status = problems.length || !review ? 'incomplete' : review.status
+  const finalGuard = review?.candidate ? guardScope(review.candidate, sizeTier.tier, input.idea, review.unlinkedFeatures) : null
   return {
     mode: 'write' as const,
-    status, problems: allProblems, authorDecisions: review?.authorDecisions ?? [], exploration, draft, draftContract, review,
-    spec: review?.candidate ?? null, phases: [...phases, ...(review?.phases ?? [])], writeMs: Date.now() - started,
+    status, problems: allProblems, authorDecisions: review?.authorDecisions ?? [], followUps: review?.followUps ?? [], exploration, draft, draftContract, review,
+    spec: finalGuard?.spec ?? null, phases: [...phases, ...(review?.phases ?? [])], writeMs: Date.now() - started,
+    sizeTier, movedFeatures: [...(draftGuard?.moved ?? []), ...(finalGuard?.moved ?? [])],
   }
 }
 export type WriteResult = Awaited<ReturnType<typeof writePipeline>>

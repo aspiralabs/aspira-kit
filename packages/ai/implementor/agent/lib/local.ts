@@ -7,6 +7,7 @@
 // loads, agent/skills/aspira-implementor/SKILL.md) and its instructions (agent/instructions.md).
 // Nothing in this file restates their rules.
 
+import { excerptGuidelines } from '@aspiralabs/ai/common/lib/packet'
 import { extendFilesFor } from '@aspiralabs/ai/common/lib/aspira-config'
 import { execFile } from 'node:child_process'
 import { RESEARCH_RULE, sessionResearchTools } from '@aspiralabs/ai/common/lib/research-rule'
@@ -345,14 +346,30 @@ async function agentFiles(deps: LocalDeps): Promise<AgentFiles> {
 const fence = (body: string, lang = '') => `\`\`\`${lang}\n${body}\n\`\`\``
 const schemaText = (name: SchemaName) => fence(JSON.stringify(z.toJSONSchema(SCHEMAS[name], { io: 'input' }), null, 2), 'json')
 
-async function knowledgeSection(dir: string): Promise<string> {
+/** The rule ids a lane's rules name (`REV-014 Authorize every route`). */
+const ruleIdsOf = (rules: readonly string[]): string[] => [...new Set(rules.flatMap((rule) => [...rule.matchAll(/\b([A-Z]{2,10}-\d+)\b/g)].map((match) => match[1]!)))]
+
+/**
+ * The knowledge section of an orchestrator stage. `ruleIds` given (a wave-commit stage, NOM-79 speed): the
+ * text of only those rules, from REQUIRED.md, with the file named, since the plan and parallelize stages of
+ * this same session already had REQUIRED.md in full. Without ids, or when none of them is in REQUIRED.md,
+ * REQUIRED.md in full as before.
+ */
+async function knowledgeSection(dir: string, ruleIds?: readonly string[]): Promise<string> {
   const files = await knowledgeFiles(dir)
   const required = await readFile(join(dir, REQUIRED_NAME), 'utf8')
+  const excerpt = ruleIds?.length ? excerptGuidelines(required, ruleIds) : ''
+  const list = ['', ...files.map((file) => `- ${file.path}: ${file.title}`), '']
+  if (excerpt) return [
+    `The Notion rules for this run are in ${dir} (the agent's /workspace/knowledge). This session read ${REQUIRED_NAME} in full at the plan and parallelize stages; below is the text of the rules this wave's lanes carry. Open ${join(dir, REQUIRED_NAME)} again for any other rule.`,
+    ...list,
+    `### ${REQUIRED_NAME} (the rules this wave carries: ${ruleIds!.join(', ')})`,
+    '',
+    excerpt,
+  ].join('\n')
   return [
     `The Notion rules for this run are in ${dir} (the agent's /workspace/knowledge). Read ${REQUIRED_NAME} in full; use the index and topic files for what the work touches.`,
-    '',
-    ...files.map((file) => `- ${file.path}: ${file.title}`),
-    '',
+    ...list,
     `### ${REQUIRED_NAME}`,
     '',
     required.trim(),
@@ -426,7 +443,11 @@ function workerPrompt(args: { id: string; output: string; files: AgentFiles; val
   ].join('\n')
 }
 
-/** Project instruction files a worker reads: AGENTS.md and CLAUDE.md from the repo root down to each written directory, and constraints.md. */
+/**
+ * Project instruction files a worker reads: AGENTS.md and CLAUDE.md from the repo root down to each written
+ * directory, constraints.md, and the knowledge pages. A lane whose rules name ids (NOM-79 speed) gets those
+ * rules' text in its brief instead, so `knowledge` is then only REQUIRED.md's path, not every topic page.
+ */
 function readInFull(repo: string, scope: string[], knowledge: { path: string }[]): string[] {
   const dirs = new Set<string>([''])
   for (const path of scope) {
@@ -583,6 +604,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
   const files = await agentFiles(deps)
   const knowledgeText = await knowledgeSection(knowledgeDir)
   const knowledgeList = await knowledgeFiles(knowledgeDir)
+  const requiredText = await readFile(join(knowledgeDir, REQUIRED_NAME), 'utf8')
   const finish = input.finish === true
   await mkdir(join(runDir, 'prompts'), { recursive: true })
 
@@ -639,9 +661,10 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
   })
   const first: (number | string)[] = files.procedure.includes('\n## Run to completion') ? ['Run to completion', 1, 2] : [1, 2]
 
-  async function orchestrator(task: OrchestratorStage, schema: SchemaName, output: string, outcome: { error?: string; retry?: boolean }, extraFacts: Record<string, unknown> = {}): Promise<LocalPending> {
+  async function orchestrator(task: OrchestratorStage, schema: SchemaName, output: string, outcome: { error?: string; retry?: boolean }, extraFacts: Record<string, unknown> = {}, ruleIds?: readonly string[]): Promise<LocalPending> {
     const prompt = promptFile(task.id)
-    await writeFile(prompt, orchestratorPrompt({ task, output, schema, files, facts: facts(extraFacts), knowledge: knowledgeText, repo: source.repo, knowledgeDir }))
+    const knowledge = ruleIds?.length ? await knowledgeSection(knowledgeDir, ruleIds) : knowledgeText
+    await writeFile(prompt, orchestratorPrompt({ task, output, schema, files, facts: facts(extraFacts), knowledge, repo: source.repo, knowledgeDir }))
     await save()
     return { pending: true, status: 'pending', stage: task.stage, ...(task.wave === undefined ? {} : { wave: task.wave }), workDir: source.workDir, runDir, parallel: false, tasks: [{ id: task.id, agent: 'orchestrator', prompt, output, schema, ...taskModel('implementor.orchestrator', 'opus' as SessionModel, source.repo), ...outcome }] }
   }
@@ -709,6 +732,8 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
       if ('missing' in result || 'value' in result) continue
       if (pendingTasks.length >= state.maxParallel) continue
       const testIds = [...new Set(lane.tasks.flatMap((t) => tasksById.get(t)?.testIds ?? []))]
+      // NOM-79 speed: the lane's rules' own text, instead of every knowledge page read in full by every worker.
+      const laneExcerpt = excerptGuidelines(requiredText, ruleIdsOf(lane.rules))
       const values = [
         `- Repository: ${source.repo}`,
         `- Plan: ${source.planFile}; spec or ticket: ${source.kind === 'plan' ? 'the Source spec in the plan header' : source.path}`,
@@ -720,9 +745,10 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
         '',
         fence(JSON.stringify(testIds.map(rawTest), null, 2), 'json'),
         '',
-        `- Read these in full before writing code: ${readInFull(source.repo, lane.writeScope, knowledgeList).join(', ')}`,
+        `- Read these in full before writing code: ${readInFull(source.repo, lane.writeScope, laneExcerpt ? knowledgeList.filter((file) => basename(file.path) === REQUIRED_NAME).map((file) => ({ path: `${file.path} (only for a rule the text below lacks)` })) : knowledgeList).join(', ')}`,
         `- Rules that apply here: ${lane.rules.length === 0 ? '(none selected beyond the files above)' : ''}`,
         ...lane.rules.map((rule) => `  - ${rule}`),
+        ...(laneExcerpt ? ['- Their text, from REQUIRED.md:', '', laneExcerpt, '', `- Topic pages (open one when a rule above or REQUIRED.md's routing table points to it for this work): ${knowledgeList.map((file) => file.path).filter((file) => basename(file) !== REQUIRED_NAME && basename(file) !== 'INDEX.md').join(', ') || 'none'}`] : []),
         `- UI: ${lane.ui === '' ? 'none' : lane.ui}`,
         '- WRITE SCOPE (the only files you may create or modify):',
         ...lane.writeScope.map((path) => `  - ${path}`),
@@ -756,7 +782,8 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
         own.length === 0 ? '' : `Lanes ${own.map((l: Lane) => `${l.id} (${l.tasks.join(', ')})`).join(', ')} have no worker: build them yourself now.`,
         'Then verify, commit and log the wave as the Procedure says, and record it in the output.',
       ].filter((line) => line !== '').join(' ')
-      return orchestrator({ id, stage: 'wave-commit', sections: [5], does, wave: number }, 'WAVE_RESULT', output, result, { wave: number, lanes: wave.lanes })
+      // NOM-79 speed: a wave-commit stage gets the text of its lanes' rules, not REQUIRED.md in full again.
+      return orchestrator({ id, stage: 'wave-commit', sections: [5], does, wave: number }, 'WAVE_RESULT', output, result, { wave: number, lanes: wave.lanes }, ruleIdsOf(wave.lanes.flatMap((l: Lane) => l.rules)))
     }
   }
 

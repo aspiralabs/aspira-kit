@@ -107,7 +107,9 @@ it('writes prompt files from the live agent files, so editing the agent changes 
   expect(research.stage).toBe('research')
   const prompt = await readFile(research.tasks[0]!.prompt, 'utf8')
   expect(prompt).toContain(`## System\n\n${researchSystem}\n`)
-  expect(prompt).toContain(`REQUIRED GUIDELINES:\n${await readFile(join(f.knowledge, 'REQUIRED.md'), 'utf8')}`)
+  // NOM-79 speed: the required rules' text, excerpted, and the file named.
+  expect(prompt).toContain(`REQUIRED GUIDELINES (excerpts: the text of the 1 of 1 required rules this phase checks; the full file is ${join(f.knowledge, 'REQUIRED.md')}`)
+  expect(prompt).toContain('REV-001')
   expect(prompt).toContain(`\n\n${researchInstructions}\n`)
   expect(prompt).toContain(join(f.knowledge, 'api-design.md'))
   const router = await readFile(research.router, 'utf8')
@@ -140,9 +142,11 @@ it('validates outputs against the agent schemas, refuses a mid-run knowledge cha
   const planning = pending(await runLocal({ specPath: f.specPath, repoPath: f.repo, outputDir: f.outputDir }, { env }))
   expect(planning.stage).toBe('planning')
   const planPrompt = await readFile(planning.tasks[0]!.prompt, 'utf8')
-  expect(planPrompt).toContain(`\n\nRESEARCH:\n${JSON.stringify(evidence)}\n\nGUIDELINE PAGES READ DURING RESEARCH (full text):\nSOURCE ${join(f.knowledge, 'testing-standards.md')}\n`)
-  expect(planPrompt).toContain('TEST-001 Write the failing test first.')
-  expect(planPrompt).toContain(`API-001 Version every route.\n\n\n${planningInstructions}\n`)
+  // NOM-79 speed: the topic pages by name, not in full.
+  expect(planPrompt).toContain(`\n\nRESEARCH:\n${JSON.stringify(evidence)}\n\nGUIDELINE PAGES READ DURING RESEARCH (by name;`)
+  expect(planPrompt).toContain(`\n- ${join(f.knowledge, 'testing-standards.md')}\n`)
+  expect(planPrompt).not.toContain('TEST-001 Write the failing test first.')
+  expect(planPrompt).toContain(`\n\n${planningInstructions}\n`)
 
   const original = await readFile(join(f.knowledge, 'api-design.md'), 'utf8')
   await writeFile(join(f.knowledge, 'api-design.md'), `${original}API-002 Added mid-run.\n`)
@@ -300,7 +304,7 @@ it('runs one explorer per area in parallel before research, folds their touches 
   await writeFile(research.tasks[0]!.output, JSON.stringify({ facts: [], checks: [{ rule: 'REV-001', evidence: 'src/items.ts:1' }], gaps: [], decisions: [] }))
   const planning = pending(await runLocal(args, { env: {} }))
   const prompt = await readFile(planning.tasks[0]!.prompt, 'utf8')
-  expect({ index: prompt.includes('SOURCE ALREADY READ'), packet: prompt.includes('SOURCE src/items.ts ('), touch: prompt.includes('"path":"src/items.ts","operation":"modify"'), fact: prompt.includes('save is the only export') }).toEqual({ index: true, packet: false, touch: true, fact: true })
+  expect({ index: prompt.includes("SOURCE ALREADY IN RESEARCH'S PACKET"), packet: prompt.includes('SOURCE src/items.ts ('), touch: prompt.includes('"path":"src/items.ts","operation":"modify"'), fact: prompt.includes('save is the only export') }).toEqual({ index: true, packet: false, touch: true, fact: true })
   // The plan cites the target by symbol: no line number needed.
   const plan = validPlan(); plan.tasks[1]!.changes[0]!.evidence = ['src/items.ts#save']
   await writeFile(planning.tasks[0]!.output, JSON.stringify(plan))

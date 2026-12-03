@@ -9,6 +9,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { GAPS, TIME_BASES, TOOL_COUNT_BASES, USAGE_SCOPE_VALUES } from '@aspiralabs/ai/common/lib/telemetry'
+import { SIZE_TIERS } from '@aspiralabs/ai/common/lib/size-tier'
 import { buildStopSchema } from '#build-feature/build-status.ts'
 
 /** Where the driver keeps its files inside the ticket's working folder. */
@@ -103,6 +104,10 @@ const runSchema = z.object({
   approve: z.object({ step: z.enum(['spec-writer', 'planner']), reason: text }).optional(),
   /** The ticket's worktree the run worked in (F50). */
   worktree: z.string().optional(),
+  /** NOM-79: `--size` as the human invoked it, passed to the spec writer and the planner. */
+  size: z.enum(SIZE_TIERS).optional(),
+  /** NOM-79: `--full-review`, passed to the spec writer and the planner. */
+  fullReview: z.boolean().optional(),
   /** KIT-19: the run's telemetry file was written (once; a later --finish never rewrites it), where, and the file block it was attached as. */
   telemetry: z.object({ written: z.boolean(), attached: z.string().optional(), file: z.string().optional() }).optional(),
 })
@@ -210,6 +215,8 @@ export const runStateSchema = z.object({
   afterAsks: afterAsksSchema.nullable().default(null),
   /** State the later-phase modules keep for themselves (gate, step8, step10, review, release-row). */
   phases: z.record(z.string(), z.unknown()).default({}),
+  /** NOM-79: the size tier, as the last spec-writer or planner export recorded it (computed by code, never a Notion property); null until one has. */
+  sizeTier: z.object({ tier: z.enum(SIZE_TIERS), reasons: z.array(z.string()).default([]), step: text }).nullable().default(null),
 })
 export type RunState = z.infer<typeof runStateSchema>
 

@@ -12,6 +12,7 @@ import { readRunStatus } from '@aspiralabs/ai/common/lib/run-status'
 import { currentApproval, type ApprovableStep } from '@aspiralabs/ai/common/lib/author-approval'
 import { commandFor, nextStep } from '@aspiralabs/ai/playbook'
 import { emptyRunState, readRunState, type RunState } from '#build-feature/run-state.ts'
+import type { SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 import { analyzedApps, analyzerReady, readImplementorApps } from '#build-feature/step-results.ts'
 
 /** The steps, in Playbook order. */
@@ -25,6 +26,9 @@ export const isStep = (value: string): value is StepName => (STEPS as readonly s
  * a cloud run passes nothing and a needs-author result stops it, naming the open decisions.
  */
 export const TAKE_RECOMMENDED: readonly StepName[] = ['groomer', 'spec-writer', 'planner']
+
+/** The steps the run passes --size and --full-review to (NOM-79), in the default mode only: their cloud modes refuse both. */
+export const SIZED_STEPS: readonly StepName[] = ['spec-writer', 'planner']
 
 /**
  * How the run runs each step (F2, Q10 revised; KIT-51): 'local', the default, runs the step skill in this
@@ -103,6 +107,10 @@ export type RouteFacts = {
   mode?: Mode
   /** --autonomous (KIT-24): the groomer runs with --autonomous, in the default mode only. */
   autonomous?: boolean
+  /** --size (NOM-79): passed to the spec writer and the planner in the default mode. */
+  size?: SizeTier
+  /** --full-review (NOM-79): passed to the spec writer and the planner in the default mode. */
+  fullReview?: boolean
   /** This ticket's PR was merged by a build-feature run (state.phases.merge). */
   merged?: boolean
 }
@@ -140,7 +148,7 @@ export function launcherFor(command: string, mode: Mode): string[] {
  * A row's command as the run invokes it: ID filled, <app-dir> filled; in the default mode the row's
  * command plus --take-recommended where it applies, in cloud mode the same command with --cloud.
  */
-export function stepCommand(status: string, facts: Pick<RouteFacts, 'id' | 'app' | 'mode' | 'autonomous'>): StepRoute {
+export function stepCommand(status: string, facts: Pick<RouteFacts, 'id' | 'app' | 'mode' | 'autonomous' | 'size' | 'fullReview'>): StepRoute {
   const row = nextStep(status)
   const filled = row === null ? null : commandFor(row, facts.id)
   if (filled === null) throw new Error(`the Playbook row for ${status} has no command`)
@@ -153,7 +161,8 @@ export function stepCommand(status: string, facts: Pick<RouteFacts, 'id' | 'app'
   }
   const taken = TAKE_RECOMMENDED.includes(step) ? `${command} --take-recommended` : command
   // --autonomous (KIT-24): only the groomer has a chat gate of its own (exit-criterion questions and Confirm).
-  const localCommand = facts.autonomous === true && step === 'groomer' ? `${taken} --autonomous` : taken
+  const sized = SIZED_STEPS.includes(step) ? `${taken}${facts.size ? ` --size ${facts.size}` : ''}${facts.fullReview ? ' --full-review' : ''}` : taken
+  const localCommand = facts.autonomous === true && step === 'groomer' ? `${sized} --autonomous` : sized
   return { kind: 'step', step, command: localCommand, launcher: launcherFor(localCommand, mode) }
 }
 
@@ -252,7 +261,7 @@ const PLAN_FILE = 'plan.review/trace/plan.json'
  * edited later never moves the route back. Each step stage uses the Playbook row of the Status it maps to; the
  * implement and review walks join in one sequence that has no Step 8 push or PR, no release row and no merge.
  */
-export async function routeRunState(folder: string, facts: Pick<RouteFacts, 'id' | 'app' | 'mode' | 'autonomous'>): Promise<RunStateRoute> {
+export async function routeRunState(folder: string, facts: Pick<RouteFacts, 'id' | 'app' | 'mode' | 'autonomous' | 'size' | 'fullReview'>): Promise<RunStateRoute> {
   const state: RunState = await readRunState(folder).catch(() => emptyRunState())
   const has = (file: string): boolean => existsSync(join(folder, file))
   const lastReady = (step: StepName): boolean | null => {

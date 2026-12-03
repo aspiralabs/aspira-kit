@@ -1,9 +1,12 @@
+import { blastRadiusPaths } from '@aspiralabs/ai/common/lib/size-tier'
 import { createHash } from 'node:crypto'
 import { notionReadToolsFromEnv } from '@aspiralabs/ai/common/lib/notion-read'
 import { CLOUD_RESEARCH_TOOLS } from '@aspiralabs/ai/common/lib/research-rule'
 import { readFile } from 'node:fs/promises'
 import { basename, dirname, relative, resolve } from 'node:path'
-import { takenDecision } from '@aspiralabs/ai/common/lib/decisions'
+import { followUpLine, takeRecommendedGuarded } from '@aspiralabs/ai/common/lib/decisions'
+import { tierLine, type SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
+import { addSkipped } from '@aspiralabs/ai/common/lib/spec'
 import { modelSession, reviewModelCall, reviewModels } from '@aspiralabs/ai/spec-reviewer/lib/models'
 import { readAnswers, renderDecisionsFile, renderFindings, renderFindingsSection, withSettledDecisions } from '@aspiralabs/ai/spec-reviewer/lib/report'
 import { systemPrompt as reviewSystemPrompt } from '@aspiralabs/ai/spec-reviewer/lib/review'
@@ -25,7 +28,7 @@ import { draftSchema, exploreAreas, exploreSchema, uiPattern, writePipeline, wri
  * `takeRecommended` (F10): every decision the review leaves open is taken as the agent's recommended
  * option instead of waiting on the author.
  */
-export type RunInput = { ideaPath?: string; specPath?: string; repoPath: string; guidelinesPath: string; outputDir?: string; uiRequired?: boolean; takeRecommended?: boolean; /** The run packet build-feature wrote (KIT-48), put in front of every phase's context. */ packetPath?: string }
+export type RunInput = { ideaPath?: string; specPath?: string; repoPath: string; guidelinesPath: string; outputDir?: string; uiRequired?: boolean; takeRecommended?: boolean; /** The run packet build-feature wrote (KIT-48), put in front of the explore phase's context. */ packetPath?: string; /** --size (NOM-79). */ size?: SizeTier; /** --full-review (NOM-79). */ fullReview?: boolean }
 
 /** The ticket folder an input lives in: the spec's own directory, or its parent when the spec is the previous export's spec.reviewed.md. */
 const folderOf = (input: Pick<RunInput, 'ideaPath' | 'specPath'>): string => {
@@ -71,12 +74,38 @@ export async function prepareWrite(input: RunInput, signal: AbortSignal) {
   if (/TRUNCATED by the Notion API/i.test(guidelines)) throw new Error('Required guidelines snapshot is truncated')
   const uiRequired = input.uiRequired ?? uiPattern.test(mode === 'write' ? idea : (spec ?? ''))
   const areas = mode === 'write' ? exploreAreas(idea, repo.files.keys()) : []
-  return { dir, mode, idea, spec, guidelines, repo, uiRequired, answers, takeRecommended: input.takeRecommended ?? false, areas, packet }
+  return { dir, mode, idea, spec, guidelines, repo, uiRequired, answers, takeRecommended: input.takeRecommended ?? false, areas, packet, size: input.size, fullReview: input.fullReview ?? false }
 }
 export type Prepared = Awaited<ReturnType<typeof prepareWrite>>
 
+/**
+ * The source packet the spec writer inlines (NOM-79 speed): budgeted like the planner's, so only the files
+ * the spec's blast radius names (review) or the idea names by path (write), and their tests, are inlined in
+ * line windows; schema, policy and imports the selection reaches are named, and the read tools open them.
+ */
+export const specSourcePacket = (repo: Prepared['repo'], mode: Prepared['mode'], text: string): string =>
+  repo.sourcePacket?.(text, { focus: mode === 'review' ? blastRadiusPaths(text) : [] }) ?? repo.packet(text)
+const specSourceIndex = (repo: Prepared['repo'], mode: Prepared['mode'], text: string): string =>
+  repo.sourcePacketIndex?.(text, { focus: mode === 'review' ? blastRadiusPaths(text) : [] }) ?? repo.packetIndex?.(text) ?? ''
+
 export const writeContext = ({ repo, idea, spec, mode, packet }: Prepared, catalog: string) =>
-  `${packet ? `RUN PACKET (data):\n${packet}\n\n` : ''}${repo.instructions}\n${repo.packet(mode === 'review' ? (spec ?? '') : idea)}\nAspira UI catalog (read in preparation): ${catalog}\nSnapshot gaps: ${repo.gaps.join('; ')}`
+  `${packet ? `RUN PACKET (data):\n${packet}\n\n` : ''}${repo.instructions}\n${specSourcePacket(repo, mode, mode === 'review' ? (spec ?? '') : idea)}\nAspira UI catalog (read in preparation): ${catalog}\nSnapshot gaps: ${repo.gaps.join('; ')}`
+
+/**
+ * The compact packet's sources for the review phases (NOM-79): every repository path, and two contexts
+ * without the run packet's full path map: the reading phase's (instructions and the inlined source
+ * packet) and the later phases' (instructions and the packet index).
+ */
+export const compactSources = ({ repo, idea, spec, mode }: Prepared, catalog: string, guidelinesSource: string) => {
+  const text = mode === 'review' ? (spec ?? '') : idea
+  const tail = `Aspira UI catalog (read in preparation): ${catalog}\nSnapshot gaps: ${repo.gaps.join('; ')}`
+  return {
+    files: [...new Set([...repo.files.keys(), ...(repo.tracked ?? [])])],
+    readContext: `${repo.instructions}\n${specSourcePacket(repo, mode, text)}\n${tail}`,
+    indexContext: `${repo.instructions}\n${specSourceIndex(repo, mode, text)}\n${tail}`,
+    guidelinesSource,
+  }
+}
 
 /**
  * With take-recommended, every decision the review left open is recorded with takenDecision before
@@ -87,9 +116,13 @@ export const writeContext = ({ repo, idea, spec, mode, packet }: Prepared, catal
 export function applySnapshotGaps(result: WriteResult, { takeRecommended }: Prepared) {
   // Snapshot gaps (files not indexed for size) are notes in the evidence packet, never a problem: they used to end every run on a repository with one large tracked file incomplete (KIT-29).
   if (takeRecommended && result.status === 'needs-author') {
-    result.authorDecisions = result.authorDecisions.map((decision) => (decision.decidedBy === 'open' ? takenDecision(decision.id, decision) : decision))
+    // A decision whose recommended option adds scope is never taken: it is a follow-up in the spec (NOM-79).
+    const guarded = takeRecommendedGuarded(result.authorDecisions)
+    result.authorDecisions = guarded.decisions
+    result.followUps = [...result.followUps, ...guarded.followUps]
     result.status = result.authorDecisions.some((decision) => decision.decidedBy === 'open') ? 'needs-author' : 'ready'
   }
+  if (result.followUps.length && result.spec !== null && !result.followUps.every((decision) => result.spec!.includes(`- ${decision.id} — `))) result.spec = addSkipped(result.spec, result.followUps.map(followUpLine))
 }
 
 const list = (items: string[]) => (items.length ? items.map((item) => `- ${item}`).join('\n') : '- none')
@@ -99,7 +132,7 @@ export function writeFiles(result: WriteResult, { idea, spec, guidelines, mode }
   const { exploration, draft, review } = result
   const files: Record<string, string> = {
     'trace/guidelines.md': guidelines,
-    'trace/checks.md': `# Checks\n\nStatus: ${result.status}\n\n${list(result.problems)}\n\n## Evidence gaps left open\n\n${list((review?.openGaps ?? []).map((gap) => `${gap.id} (${gap.source}): ${gap.text}`))}\n\n${mode === 'write' ? `## Draft contract\n\n${draft ? list(result.draftContract) : 'No draft.'}\n\n` : ''}${review?.reviews.map((r) => `## ${r.phase}\n\n${r.output.checks.map((c) => `- ${c.rule}: ${c.evidence}`).join('\n')}`).join('\n\n') ?? ''}`,
+    'trace/checks.md': `# Checks\n\nStatus: ${result.status}\n\n${tierLine(result.sizeTier)}\n\n${list(result.problems)}\n\n## Skipped / Follow-ups\n\n${list([...result.movedFeatures.map((moved) => `${moved.id} (${moved.reason === 'cap' ? 'over the tier cap' : 'not traced to the idea'}): ${moved.description}`), ...result.followUps.map((decision) => `${decision.id} (adds scope, not taken): ${decision.question}`)])}\n\n## Evidence gaps left open\n\n${list((review?.openGaps ?? []).map((gap) => `${gap.id} (${gap.source}): ${gap.text}`))}\n\n${mode === 'write' ? `## Draft contract\n\n${draft ? list(result.draftContract) : 'No draft.'}\n\n` : ''}${review?.reviews.map((r) => `## ${r.phase}\n\n${r.output.checks.map((c) => `- ${c.rule}: ${c.evidence}`).join('\n')}`).join('\n\n') ?? ''}`,
     // The review half renders through the spec reviewer's own code: sorted findings, checkbox decisions.
     'trace/findings.md': review ? renderFindings(review.findings, review.synthesis, review.gaps) : '# Findings\n\nNo review findings: the review did not run.\n',
     'trace/decisions.md': renderDecisionsFile(result.status, result.authorDecisions, review?.synthesis ?? null),
@@ -160,7 +193,7 @@ export async function runWrite(input: RunInput, options: { signal?: AbortSignal;
     return reviewCall(request)
   })
   try {
-    const result = await writePipeline({ idea, guidelines, context: writeContext(prepared, JSON.stringify(catalog)), uiRequired, answers, areas: prepared.areas, ...(spec === undefined ? {} : { spec }) }, call, options)
+    const result = await writePipeline({ idea, guidelines, context: writeContext(prepared, JSON.stringify(catalog)), uiRequired, answers, areas: prepared.areas, ...tierInput(prepared), compact: compactSources(prepared, JSON.stringify(catalog), 'trace/guidelines.md (the read_guideline tool reads its pages)'), ...(spec === undefined ? {} : { spec }) }, call, options)
     const uiReviewed = result.review !== null && (uiRequired || uiPattern.test(result.draft?.spec ?? spec ?? ''))
     // A successful catalog listing is the requirement (KIT-35): a catalog with nothing in it has nothing to get_component.
     if (uiReviewed && !mcp.reads.some((read) => read.ok && read.tool.endsWith('__list_components'))) {
@@ -183,7 +216,7 @@ export async function runWrite(input: RunInput, options: { signal?: AbortSignal;
       const analysis = runAnalysis(session.ledger, result.phases, { prepareMs, reviewMs: result.writeMs, exportMs, totalMs, status: result.status })
       reportedCostUsd = analysis.reportedCostUsd
       const report = { ...result, review: result.review && { ...result.review, candidate: undefined }, spec: undefined, input: { ...input, repoCommit: repo.commit, repoDirty: repo.dirty }, specSha256: specSha256(files), codebaseMap: CLOUD_MAP_LINE, models, reportedCostUsd, mcp: mcp.sources, mcpReads: mcp.reads, prepareMs, exportMs, totalMs, dir }
-      return { 'run-analysis.md': `${analysis.markdown}\n${CLOUD_MAP_LINE}\n`, 'trace/review.json': JSON.stringify(report, null, 2) }
+      return { 'run-analysis.md': `${analysis.markdown}\n${tierLine(result.sizeTier)}\n\n${CLOUD_MAP_LINE}\n`, 'trace/review.json': JSON.stringify(report, null, 2) }
     })
     return summary(result, dir, { prepareMs, reportedCostUsd, totalMs })
   } finally { await mcp.close() }
@@ -192,8 +225,12 @@ export async function runWrite(input: RunInput, options: { signal?: AbortSignal;
 /** The export's own hash of spec.reviewed.md, so a later run (the planner's review-facts) can tell whether it still describes this review (F33). */
 export const specSha256 = (files: Record<string, string>): string | undefined => (files['spec.reviewed.md'] === undefined ? undefined : createHash('sha256').update(files['spec.reviewed.md']).digest('hex'))
 
+/** The --size and --full-review a run passes to writePipeline. */
+export const tierInput = ({ size, fullReview }: Pick<Prepared, 'size' | 'fullReview'>) => ({ ...(size === undefined ? {} : { size }), ...(fullReview ? { fullReview } : {}) })
+
 export function summary(result: WriteResult, dir: string, extra: Record<string, number>) {
   return {
+    sizeTier: result.sizeTier.tier,
     status: result.status, mode: result.mode, dir, spec: result.spec === null ? null : resolve(dir, 'spec.reviewed.md'), draft: result.draft ? resolve(dir, 'spec.draft.md') : null,
     findings: result.review?.findings.length ?? 0, problems: result.problems, openGaps: result.review?.openGaps ?? [], authorDecisions: result.authorDecisions, writeMs: result.writeMs, ...extra,
   }

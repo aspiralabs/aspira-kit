@@ -64,3 +64,9 @@ pnpm exec eve info
 ```
 
 Tests use synthetic specs and fake model calls. They establish orchestration, validation and output behavior, not live model quality or speed. This package is published with the kit; a change to it needs a changeset.
+
+## Size tiers (NOM-79)
+
+The planner reuses the size tier the spec writer recorded in `spec.reviewed/trace/review.json`. On XS, with the spec writer's exploration there, it skips explore and research and runs one `planning-lite` phase whose flat files and tests list code turns into a three-task plan (tests, implementation, verification): one test per Feature and a verification command, no correction pass, no guideline coverage ask. S gets one correction pass; M and L are unchanged. `--size xs|s|m|l` and `--full-review` override it, as for the spec writer.
+
+At every tier the context is budgeted: the source packet inlines only the touched files and their tests, in line windows around the cited lines, within 60KB (the rest by name); each phase gets the text of only the rules it checks, with REQUIRED.md named; guideline topic pages and the run packet's repository map are named, not inlined; a correction pass gets the plan, its failed checks and research's touch list, not the research again. On S the spec writer's exploration replaces the planner's explorers.

@@ -10,10 +10,11 @@ import { openDecisions } from '@aspiralabs/ai/common/lib/decisions'
 import type { SessionModel } from '@aspiralabs/ai/common/lib/session-model'
 import { taskModel, type Effort } from '@aspiralabs/ai/common/lib/model-config'
 import type { Call } from '@aspiralabs/ai/spec-reviewer/lib/pipeline'
-import { lenses, reviewSchema, synthesisSchema, systemPrompt as reviewSystemPrompt } from '@aspiralabs/ai/spec-reviewer/lib/review'
+import { criticSchema, lenses, reviewSchema, synthesisSchema, systemPrompt as reviewSystemPrompt } from '@aspiralabs/ai/spec-reviewer/lib/review'
+import { tierLine } from '@aspiralabs/ai/common/lib/size-tier'
 import { writeArtifacts } from './artifacts.ts'
 import { knowledgeConfig, knowledgeSource, loadKnowledge, snapshotKnowledge, type Env, type Knowledge } from './local-knowledge.ts'
-import { EXPLORE_MAX_STEPS, applySnapshotGaps, prepareWrite, reportDirFor, specSha256, summary, writeContext, writeFiles, type RunInput } from './runner.ts'
+import { EXPLORE_MAX_STEPS, applySnapshotGaps, compactSources, tierInput, prepareWrite, reportDirFor, specSha256, summary, writeContext, writeFiles, type RunInput } from './runner.ts'
 import { mapBriefForRun, type MapStatus } from '@aspiralabs/ai/common/lib/codebase-map-run'
 import { draftSchema, exploreSchema, writePipeline, writerSystemPrompt } from './writer.ts'
 
@@ -36,21 +37,22 @@ export type LocalDeps = { agentDir?: string; env?: Env; fetch?: (url: string, in
 /** A phase for the session to run: prompt and output are file paths; `model` the session model it runs on (KIT-48). */
 export type LocalTask = { phase: string; prompt: string; output: string; model: SessionModel; effort?: Effort; error?: string }
 
-/** Explorers on Haiku (they find and quote), specialists on Sonnet, the draft, research and reconciliation on Opus (KIT-48). */
-export const modelForPhase = (phase: string): SessionModel => (phase === 'explore' || phase.startsWith('explore:') ? 'haiku' : phase in lenses ? 'sonnet' : 'opus')
+/** Explorers on Haiku (they find and quote), specialists and the XS/S critic on Sonnet, the draft, research and reconciliation on Opus (KIT-48, NOM-79). */
+export const modelForPhase = (phase: string): SessionModel => (phase === 'explore' || phase.startsWith('explore:') ? 'haiku' : phase in lenses || phase === 'critic' ? 'sonnet' : 'opus')
 /**
  * The phase's model and effort: aspira.json `models` spec-writer.<family>, where the family is explore,
- * draft, research, specialists (every review lens) or reconciliation; else modelForPhase.
+ * draft, research, specialists (every review lens), critic (the XS/S critic) or reconciliation; else modelForPhase.
  */
 export const taskModelForPhase = (phase: string, repo: string): { model: SessionModel; effort?: Effort } =>
   taskModel(`spec-writer.${phase in lenses ? 'specialists' : phase.split(':')[0]!}`, modelForPhase(phase), repo)
 
 type LocalCall = { phase: string; prompt: string; output?: unknown; error?: string }
 
-const STAGES = ['explore', 'draft', 'research', 'specialists', 'reconciliation'] as const
-const STAGE_OF: Record<string, number> = { explore: 0, draft: 1, research: 2, synthesis: 4 }
+// The critic (NOM-79) is the XS/S tiers' one review seat: after the specialist an S change runs, in place of the reconciliation.
+const STAGES = ['explore', 'draft', 'research', 'specialists', 'critic', 'reconciliation'] as const
+const STAGE_OF: Record<string, number> = { explore: 0, draft: 1, research: 2, critic: 4, synthesis: 5 }
 const stageOf = (phase: string) => (phase.startsWith('explore:') ? 0 : (STAGE_OF[phase] ?? 3))
-const PHASE_ORDER = ['explore', 'draft', 'research', ...Object.keys(lenses), 'synthesis']
+const PHASE_ORDER = ['explore', 'draft', 'research', ...Object.keys(lenses), 'critic', 'synthesis']
 const orderOf = (phase: string) => (phase.startsWith('explore:') ? 0 : PHASE_ORDER.indexOf(phase))
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 // spec-reviewer's reviewModelCall gives each specialist this many tool rounds.
@@ -72,6 +74,7 @@ const schemaFor = (phase: string): z.ZodType => {
   if (phase === 'explore' || phase.startsWith('explore:')) return exploreSchema
   if (phase === 'draft') return draftSchema
   if (phase === 'synthesis') return synthesisSchema
+  if (phase === 'critic') return criticSchema
   return reviewSchema
 }
 const systemFor = (phase: string) => (phase === 'explore' || phase.startsWith('explore:') || phase === 'draft' ? writerSystemPrompt : reviewSystemPrompt)
@@ -88,6 +91,7 @@ const phaseNotes: Record<string, (repo: string) => string> = {
   research: (repo) => `This phase works over the source packet in the task. ${headStart(repo)} Do not start the specialists' work.`,
   synthesis: (repo) => `This phase works over the review record in the task. ${headStart(repo)}`,
   ui: (repo) => `${readOnly(repo)} The agent makes get_component this phase's first tool call. ${uiCatalog}`,
+  critic: (repo) => `This phase reviews and reconciles in one: it works over the spec, the compact packet and the idea in the task. ${headStart(repo)} The agent gives this phase ${SPECIALIST_STEPS} tool rounds; be as efficient. ${uiCatalog}`,
 }
 const specialistNote = (repo: string) => `${readOnly(repo)} The agent gives this phase ${SPECIALIST_STEPS} tool rounds; be as efficient: batch reads and searches.`
 const noteFor = (phase: string): ((repo: string) => string) => (phase.startsWith('explore:') ? phaseNotes.explore! : (phaseNotes[phase] ?? specialistNote))
@@ -157,7 +161,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}) {
   const repoRoot = resolve(input.repoPath)
   const context = writeContext(prepared, 'not preloaded in --local mode; the explore and ui phases read it through the aspiralabs-ui MCP in the session')
   // The run packet is rewritten before every step print (KIT-48), so it stays out of the fingerprint a resumed call checks.
-  const fingerprint = createHash('sha256').update(JSON.stringify([mode, idea, spec ?? null, guidelines, writeContext({ ...prepared, packet: '' }, ''), uiRequired, knowledge.digest])).digest('hex')
+  const fingerprint = createHash('sha256').update(JSON.stringify([mode, idea, spec ?? null, guidelines, writeContext({ ...prepared, packet: '' }, ''), uiRequired, knowledge.digest, ...(prepared.size !== undefined || prepared.fullReview ? [prepared.size ?? null, prepared.fullReview] : [])])).digest('hex')
   if (saved && saved.fingerprint !== fingerprint) throw new Error(`The ${mode === 'review' ? 'spec' : 'idea'}, guidelines or repository changed since this local run started. Delete ${work} to start over.`)
   await mkdir(join(work, 'prompts'), { recursive: true })
   await mkdir(join(work, 'outputs'), { recursive: true })
@@ -202,7 +206,9 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}) {
     map = await mapBriefForRun({ repo: repoRoot, workDir: work, text: JSON.stringify(explored), instruction: impactNote })
     return map.text
   }
-  const result = await writePipeline({ idea, guidelines, context: map?.text ? `${context}\n\n${map.text}` : context, uiRequired, answers, areas: prepared.areas, ...(mapBrief ? { mapBrief } : {}), ...(spec === undefined ? {} : { spec }) }, call)
+  const catalog = 'not preloaded in --local mode; read it through the aspiralabs-ui MCP in the session'
+  const compact = compactSources(prepared, catalog, knowledge.requiredFile)
+  const result = await writePipeline({ idea, guidelines, context: map?.text ? `${context}\n\n${map.text}` : context, uiRequired, answers, areas: prepared.areas, ...tierInput(prepared), compact: map?.text ? { ...compact, readContext: `${compact.readContext}\n\n${map.text}` } : compact, ...(mapBrief ? { mapBrief } : {}), ...(spec === undefined ? {} : { spec }) }, call)
   if (tasks.length) {
     // Explore tasks share one order and are pushed as their prompt writes finish, so they tie-break by area (the areas are sorted).
     tasks.sort((a, b) => orderOf(a.phase) - orderOf(b.phase) || a.phase.localeCompare(b.phase))
@@ -217,6 +223,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}) {
     '# Run analysis', '', `Status: **${result.status}**`, '',
     'Mode: **--local**. The model work ran as subagents of a Claude Code session, on that session\'s model and usage, so no cost or token counts are reported here.', '',
     `Wall time from the first local preparation (${state.startedAt}) to export: **${(totalMs / 1000).toFixed(1)}s**. It includes any time the session spent between stages.`, '',
+    tierLine(result.sizeTier), '',
     '| Phase | Result |', '| --- | --- |', ...phaseRows, '', mapReport, '',
   ].join('\n')
   // One sentence for a non-ready status: the open decision count and the decisions file for

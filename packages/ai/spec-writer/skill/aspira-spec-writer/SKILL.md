@@ -1,7 +1,7 @@
 ---
 name: aspira-spec-writer
 description: The one spec step. From an idea (a Feature Board ticket at Ready: Idea, a file, a Notion page or inline text) it explores the repository, writes a draft in the Aspira spec contract and runs the official spec review on it; from In Review: Spec it reviews the answered spec again, so a spec is reviewed once per round, never twice. By default the pipeline runs inside this Claude Code session; with --cloud it runs spec-writer as a separate process on Claude and OpenAI models. Use for /aspira-spec-writer or requests to write or re-review a spec.
-argument-hint: [<ticket ID | Notion URL> | <idea.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--parent-run RUN:NONCE]
+argument-hint: [<ticket ID | Notion URL> | <idea.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE]
 disable-model-invocation: true
 ---
 
@@ -37,10 +37,10 @@ The default stays in this session. Use `--cloud` when the spec should be reviewe
 ## Default: run the pipeline in this session
 
 ```bash
-<skill-dir>/scripts/spec-writer.sh local [<ticket> | <idea.md> --no-ticket] [--force-pull] [--guidelines /absolute/REQUIRED.md] [--repo DIR] [--output DIR] [--finish] [--verify] [--take-recommended] [--parent-run RUN:NONCE] [--attach JSON]
+<skill-dir>/scripts/spec-writer.sh local [<ticket> | <idea.md> --no-ticket] [--force-pull] [--guidelines /absolute/REQUIRED.md] [--repo DIR] [--output DIR] [--finish] [--verify] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE] [--attach JSON]
 ```
 
-`--take-recommended` takes every decision the review leaves open as the agent's recommended option instead of waiting on the author.
+`--take-recommended` takes every decision the review leaves open as the agent's recommended option instead of waiting on the author, except one whose recommended option adds scope the idea did not ask for: that one is listed under the spec's `## Skipped / Follow-ups`. `--size xs|s|m|l` sets the size tier instead of the one read from what the change touches; it never goes below m for a change touching an API route, auth, a schema, a migration or env/config. `--full-review` runs the full path whatever the tier. Both are for local only. An XS or S change gets one `critic` task (on sonnet) instead of research, six specialists and reconciliation, and keeps at most 5 (XS) or 8 (S) Features; the rest move under `## Skipped / Follow-ups`.
 
 When aspira.json has `"useCodebaseMap": true` (off when absent), the run uses the codebase map: a missing or stale map is built at the start of the run, the brief for the files the idea touches goes into the draft and the review, and the report says `Codebase map: used` or `Codebase map: not used (<reason>)`. A failed build never stops the run.
 

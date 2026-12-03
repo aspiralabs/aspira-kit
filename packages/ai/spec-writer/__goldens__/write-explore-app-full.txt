@@ -80,6 +80,12 @@ TASK: the fixed phase prompt.
       "items": {
         "type": "string"
       }
+    },
+    "touches": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": [

@@ -1,7 +1,7 @@
 ---
 name: aspira-planner
 description: Turn a reviewed business spec into concrete implementation tasks and unit/integration test checklists by calling the Aspira planner agent. By default the pipeline runs inside this Claude Code session; with --cloud it runs the planner as a separate process. Use for /aspira-planner or requests to generate an implementation plan with this agent.
-argument-hint: [<ticket ID | Notion URL> | <spec.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--parent-run RUN:NONCE]
+argument-hint: [<ticket ID | Notion URL> | <spec.md> --no-ticket] [--cloud] [--force-pull] [--guidelines FILE] [--repo DIR] [--output DIR] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE]
 disable-model-invocation: true
 ---
 
@@ -20,10 +20,10 @@ The planner runs only from `Ready: Spec`, from its own `In Progress: Plan` (a re
 ## Default: the same pipeline in this session
 
 ```bash
-<skill-dir>/scripts/planner.sh local [<ticket> | <spec.md> --no-ticket] [--force-pull] [--guidelines /absolute/REQUIRED.md] [--repo /absolute/repository] [--output /absolute/output] [--finish] [--verify] [--take-recommended] [--parent-run RUN:NONCE] [--attach JSON]
+<skill-dir>/scripts/planner.sh local [<ticket> | <spec.md> --no-ticket] [--force-pull] [--guidelines /absolute/REQUIRED.md] [--repo /absolute/repository] [--output /absolute/output] [--finish] [--verify] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE] [--attach JSON]
 ```
 
-Each call is one synchronous step that makes no model call and launches nothing. `--take-recommended` takes every decision still open after the author's ticks as the agent's recommended option instead of waiting on the author. It prints JSON: the next stage, or the exported plan once `pending` is `false`. The driver assembles every prompt from the agent's own files when the step runs, so nothing here restates them. This default mode is not independent of this session: every phase runs on this session's model, and no cost is itemized. Every task a stage prints names its `model`, and its `effort` when aspira.json `models` sets one for `<step>.<phase>`: launch that task's subagent on that model, passing that reasoning effort to the Agent tool when the task has one.
+Each call is one synchronous step that makes no model call and launches nothing. `--take-recommended` takes every decision still open after the author's ticks as the agent's recommended option instead of waiting on the author. `--size xs|s|m|l` sets the size tier instead of the one the spec writer recorded; it never goes below m for a change touching an API route, auth, a schema, a migration or env/config. `--full-review` runs the full path whatever the tier. Both are for local only. An XS spec skips explore and research when the spec writer's exploration is in its trace and runs one `planning-lite` task (on sonnet); code builds the plan from its flat lists. It prints JSON: the next stage, or the exported plan once `pending` is `false`. The driver assembles every prompt from the agent's own files when the step runs, so nothing here restates them. This default mode is not independent of this session: every phase runs on this session's model, and no cost is itemized. Every task a stage prints names its `model`, and its `effort` when aspira.json `models` sets one for `<step>.<phase>`: launch that task's subagent on that model, passing that reasoning effort to the Agent tool when the task has one.
 
 When aspira.json has `"useCodebaseMap": true` (off when absent), the run uses the codebase map: a missing or stale map is built at the start of the run, the brief for the files the spec names goes into the research and planning prompts so the plan's file lists include the files that import them, and the report says `Codebase map: used` or `Codebase map: not used (<reason>)`. A failed build never stops the run.
 

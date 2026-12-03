@@ -15,8 +15,12 @@ import { type RunStatus } from '@aspiralabs/ai/common/lib/run-status'
 import { checkBusinessSpec } from '@aspiralabs/ai/common/lib/spec'
 import { pageIdFrom } from '@aspiralabs/ai/common/lib/knowledge'
 import type { Answer, DecisionRecord } from '@aspiralabs/ai/common/lib/decisions'
-import { applyPlanPatch, mergeDecisions, planPatchSchema, planSchema, readAnswers, renderChecks, renderDecisionsFile, renderPlan, exploreSchema, researchSchema, touchesUi, validatePlan, type Exploration, type Plan, type Research, type Touch } from './plan.ts'
-import { system, researchSystem, researchInstructions, planningInstructions, repairInstructions, exploreSystem, exploreInstructions } from './prompts.ts'
+import { applyPlanPatch, litePlanSchema, litePlanToPlan, mergeDecisions, planPatchSchema, planSchema, readAnswers, renderChecks, renderDecisionsFile, renderPlan, exploreSchema, researchSchema, touchesUi, validatePlan, type Exploration, type Plan, type Research, type Touch } from './plan.ts'
+import { system, researchSystem, researchInstructions, planningInstructions, repairInstructions, exploreSystem, exploreInstructions, liteInstructions } from './prompts.ts'
+import { tierLine, type SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
+import { liteCompactPacket, planningRuleIds, planTier, repairRoundsFor, researchFromExploration, reusesExploration, specWriterHandoff, specWriterSection, tierRuleChecks, type SpecWriterHandoff } from './tier.ts'
+import { excerptGuidelines } from '@aspiralabs/ai/common/lib/packet'
+import { blastRadiusPaths } from '@aspiralabs/ai/common/lib/size-tier'
 import { notionReadToolsFromEnv } from '@aspiralabs/ai/common/lib/notion-read'
 import { CLOUD_RESEARCH_TOOLS, RESEARCH_RULE } from '@aspiralabs/ai/common/lib/research-rule'
 
@@ -29,16 +33,16 @@ export const PLANNING_MAX_STEPS = 8
 export const EXPLORE_MAX_STEPS = 8
 import { renderFactsBlock, researchSteps, reviewFacts } from './review-facts.ts'
 
-/** Correction passes planning gets when its plan fails the checks a model can fix. */
+/** Correction passes planning gets when its plan fails the checks a model can fix (m and l; xs none, s one: repairRoundsFor, NOM-79). */
 export const REPAIR_ROUNDS = 2
 
-export type PlanInput = { specPath: string; repoPath: string; guidelinesPath: string; outputDir?: string; uiRequired?: boolean; takeRecommended?: boolean }
+export type PlanInput = { specPath: string; repoPath: string; guidelinesPath: string; outputDir?: string; uiRequired?: boolean; takeRecommended?: boolean; /** --size (NOM-79). */ size?: SizeTier; /** --full-review (NOM-79). */ fullReview?: boolean }
 
 /** The repository snapshot a plan is grounded in, as `repository` returns it. */
 export type PlanRepository = Awaited<ReturnType<typeof repository>>
 
 /** Inputs read and checked before any model work: the same for the agent and for --local. */
-export type PreparedPlan = { dir: string; spec: string; specPath: string; guidelines: string; repo: PlanRepository; uiRequired: boolean }
+export type PreparedPlan = { dir: string; spec: string; specPath: string; guidelines: string; repo: PlanRepository; uiRequired: boolean; /** Where the full required guidelines are, named in every prompt that gets only excerpts (NOM-79 speed). */ guidelinesPath?: string }
 
 /** The ticket's working folder: the spec's own directory, or its parent when the spec came from spec.reviewed/ (the reviewer's own export). */
 export function ticketFolderFor(specPath: string): string {
@@ -79,18 +83,69 @@ export async function preparePlan(input: PlanInput, signal: AbortSignal): Promis
   // The spec's path as commits cite it: repository-relative when the spec is inside the repository.
   const specFromRepo = relative(await realpath(input.repoPath), await realpath(input.specPath))
   const specPath = specFromRepo.startsWith('..') || isAbsolute(specFromRepo) ? resolve(input.specPath) : specFromRepo
-  return { dir, spec, specPath, guidelines, repo, uiRequired }
+  return { dir, spec, specPath, guidelines, repo, uiRequired, guidelinesPath: resolve(input.guidelinesPath) }
 }
 
-/** The evidence block both model phases start from: spec, required guidelines, repository instructions and source packet. */
-export function planContext(prepared: Pick<PreparedPlan, 'spec' | 'specPath' | 'guidelines' | 'repo'>, source: 'packet' | 'index' = 'packet'): string {
+/** How much of the evidence one phase gets (NOM-79 speed): which source view, which rules' text, which files. */
+export type ContextOptions = {
+  /** 'packet': the budgeted source packet (explorers, research); 'index': its index (planning, rule-checks); 'none': neither (repair). */
+  source?: 'packet' | 'index' | 'none'
+  /** The rule ids whose text this phase gets; every other rule is named by id with the guidelines file. Absent: every required rule (research). */
+  rules?: readonly string[]
+  /** The files the change touches: the spec's blast radius, the spec writer's touches, research's touches. Absent: the spec's blast radius. */
+  focus?: readonly string[]
+  /** Texts whose path:line citations pick the source windows (the spec writer's facts). */
+  facts?: readonly string[]
+  /** The repository instructions (AGENTS.md, CLAUDE.md) inline (default), or only named (repair). */
+  instructions?: boolean
+}
+
+/** Markdown links in the required guidelines: the topic pages its routing table names, by title and URL. */
+export function linkedGuidelinePages(guidelines: string): string[] {
+  const out = new Set<string>()
+  for (const match of guidelines.matchAll(/\[([^\]\n]+)\]\((https:\/\/(?:www\.|app\.)?notion\.(?:so|com)\/[^\s)]+)\)/g)) out.add(`- ${match[1]!.trim()}: ${match[2]}`)
+  return [...out]
+}
+
+/**
+ * The required guidelines as one phase gets them (NOM-79 speed): the text of only the rules it checks,
+ * every rule id by name, the topic pages the guidelines link to by name, and the full file's path. A
+ * snapshot with no rule ids has nothing to excerpt and is given whole.
+ */
+export function guidelinesSection(guidelines: string, rules: readonly string[] | undefined, source: string | undefined): string {
+  const all = requiredRules(guidelines)
+  if (!all.length) return `REQUIRED GUIDELINES:\n${guidelines}`
+  const wanted = rules === undefined ? all : all.filter((rule) => rules.includes(rule))
+  const excerpt = excerptGuidelines(guidelines, wanted)
+  const where = source ? `the full file is ${source}` : 'the full file is the required-guidelines snapshot'
+  const pages = linkedGuidelinePages(guidelines)
+  const pageList = pages.length ? `\n\nGUIDELINE PAGES THE REQUIRED GUIDELINES LINK TO (by name; read one with the guideline read tool when a task depends on it):\n${pages.join('\n')}` : ''
+  return `REQUIRED GUIDELINES (excerpts: the text of the ${wanted.length} of ${all.length} required rules this phase checks; ${where}, open it for the rest and for its routing table):\nRequired rule IDs: ${all.join(', ')}\n\n${excerpt || 'No rule text is needed for this phase.'}${pageList}`
+}
+
+/** The files a plan's evidence is about: the spec's blast radius and the given touches. */
+export const planFocus = (spec: string, touches: readonly string[] = []): string[] => [...new Set([...blastRadiusPaths(spec), ...touches])]
+
+/**
+ * The evidence block a phase starts from: spec, the required guidelines (excerpted to the phase's
+ * rules), repository instructions and the source packet (budgeted, its index, or none).
+ */
+export function planContext(prepared: Pick<PreparedPlan, 'spec' | 'specPath' | 'guidelines' | 'repo' | 'guidelinesPath'>, options: ContextOptions | 'packet' | 'index' = {}): string {
+  const opts: ContextOptions = typeof options === 'string' ? { source: options } : options
+  const source = opts.source ?? 'packet'
   // A missing root instruction file is a fact the plan can state, not evidence it lacks.
   const root = ['AGENTS.md', 'CLAUDE.md'].filter((name) => prepared.repo.files.has(name))
   const rootNote = root.length ? '' : 'The repository has no AGENTS.md or CLAUDE.md at its root.\n'
-  // Research reads the whole source packet; planning and repair get only its index, since research's
-  // facts and touch list carry what they need from it (pasting it again made every planning turn heavier).
-  const packet = source === 'index' && prepared.repo.packetIndex !== undefined ? prepared.repo.packetIndex(prepared.spec) : prepared.repo.packet(prepared.spec)
-  return `BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\nREQUIRED GUIDELINES:\n${prepared.guidelines}\n\nREPOSITORY INSTRUCTIONS:\n${rootNote}${prepared.repo.instructions}\n\n${packet}`
+  const focus = opts.focus ?? planFocus(prepared.spec)
+  // Research reads the source packet (budgeted: the touched files and their tests in line windows); planning gets
+  // only its index, since research's facts and touch list carry what they need from it; repair gets neither.
+  const packet = source === 'none' ? ''
+    : source === 'index' ? (prepared.repo.sourcePacketIndex?.(prepared.spec, { focus }) ?? prepared.repo.packetIndex?.(prepared.spec) ?? '')
+      : (prepared.repo.sourcePacket?.(prepared.spec, { focus, ...(opts.facts ? { facts: opts.facts } : {}) }) ?? prepared.repo.packet(prepared.spec))
+  const instructions = opts.instructions === false
+    ? `REPOSITORY INSTRUCTIONS: ${root.length ? `${root.join(' and ')} at the repository root (read them for a convention a fix needs)` : 'the repository has no AGENTS.md or CLAUDE.md at its root'}.`
+    : `REPOSITORY INSTRUCTIONS:\n${rootNote}${prepared.repo.instructions}`
+  return `BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\n${guidelinesSection(prepared.guidelines, opts.rules, prepared.guidelinesPath)}\n\n${instructions}${packet ? `\n\n${packet}` : ''}`
 }
 
 /** One explorer's prompt: the shared context and its area, with the packet files under it. */
@@ -120,9 +175,13 @@ export function withExplorations(research: Research, explorations: readonly { re
 /** A guideline page research read in full: Notion through the read tool, or a knowledge file in --local. */
 export type GuidelinePage = { source: string; markdown: string }
 
-/** The full text of the guideline pages research read, so planning sees them without re-reading them. */
+/**
+ * The guideline pages research read, by name (NOM-79 speed): planning used to get every page in full,
+ * on every planning and repair turn. Research's checks carry what applies; a task that depends on a page
+ * reads it with the guideline read tool.
+ */
 export function guidelinePagesSection(pages: GuidelinePage[]): string {
-  return pages.length ? `\n\nGUIDELINE PAGES READ DURING RESEARCH (full text):\n${pages.map((page) => `SOURCE ${page.source}\n${page.markdown}`).join('\n\n')}` : ''
+  return pages.length ? `\n\nGUIDELINE PAGES READ DURING RESEARCH (by name; research's checks carry what applies. Read one again only when a task depends on a rule its checks do not state):\n${pages.map((page) => `- ${page.source}`).join('\n')}` : ''
 }
 
 /** What research is told when it replies without submitting while turns remain. */
@@ -166,13 +225,41 @@ export function raisedDecisionsSection(research: Pick<Research, 'decisions'>): s
 }
 
 /** The planning phase's user prompt, over the submitted research and the author's answered decisions. */
-export function planningPrompt(context: string, research: Research, instructions: string = planningInstructions, pages: GuidelinePage[] = [], answers: readonly Answer[] = []): string {
-  return `${context}\n\nRESEARCH:\n${JSON.stringify(research)}${guidelinePagesSection(pages)}${raisedDecisionsSection(research)}${authorDecisionsSection(answers)}\n\n${instructions}`
+export function planningPrompt(context: string, research: Research, instructions: string = planningInstructions, pages: GuidelinePage[] = [], answers: readonly Answer[] = [], guidelines?: string): string {
+  return `${context}\n\nRESEARCH:\n${JSON.stringify(research)}${guidelinePagesSection(pages)}${guidelines === undefined ? '' : ruleCoverageSection(guidelines, research)}${raisedDecisionsSection(research)}${authorDecisionsSection(answers)}\n\n${instructions}`
 }
 
-/** The planning prompt for a correction pass: the previous plan and the checks it failed. */
+/**
+ * The planning prompt for a correction pass: the previous plan and the checks it failed, over a compact
+ * context (NOM-79 speed). Research's facts and the source packet were in planning's prompt and the plan
+ * carries what it took from them, so a repair gets only research's touch list, the decisions, and the
+ * text of the rules its checks name.
+ */
 export function repairPrompt(context: string, research: Research, plan: Plan, issues: string[], instructions: string = repairInstructions, pages: GuidelinePage[] = [], answers: readonly Answer[] = []): string {
-  return `${context}\n\nRESEARCH:\n${JSON.stringify(research)}${guidelinePagesSection(pages)}${raisedDecisionsSection(research)}${authorDecisionsSection(answers)}\n\nPREVIOUS PLAN:\n${JSON.stringify(plan)}\n\nPLAN CHECKS:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n\n${instructions}`
+  const compact = { touches: research.touches ?? [], decisions: research.decisions }
+  return `${context}\n\nRESEARCH (its touch list and decisions; its facts were settled in the plan. Read a file only for a line a fix needs):\n${JSON.stringify(compact)}${guidelinePagesSection(pages)}${raisedDecisionsSection(research)}${authorDecisionsSection(answers)}\n\nPREVIOUS PLAN:\n${JSON.stringify(plan)}\n\nPLAN CHECKS:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n\n${instructions}`
+}
+
+/** The rule ids a set of plan checks names (`Uncovered guideline: REV-002`, or a rule cited in a problem). */
+export const rulesNamed = (issues: readonly string[]): string[] => [...new Set(issues.flatMap((issue) => [...issue.matchAll(/\b([A-Z]{2,10}-\d+)\b/g)].map((match) => match[1]!)))]
+
+/** A correction pass's context (NOM-79 speed): the spec, the text of the rules its checks name and of the planning rules, the instructions by name, no source. */
+export const repairContext = (prepared: Pick<PreparedPlan, 'spec' | 'specPath' | 'guidelines' | 'repo' | 'guidelinesPath'>, issues: readonly string[]): string =>
+  planContext(prepared, { source: 'none', instructions: false, rules: [...new Set([...rulesNamed(issues), ...planningRuleIds(prepared.guidelines, requiredRules(prepared.guidelines))])] })
+
+/** The rules planning gets the text of (NOM-79 speed): those research's checks leave uncovered, and those that bear on tests and verification. */
+export function planningRules(guidelines: string, research: Pick<Research, 'checks'> | null): string[] {
+  const all = requiredRules(guidelines)
+  const uncovered = uncoveredRules(guidelines, research?.checks ?? [])
+  return [...new Set([...uncovered, ...planningRuleIds(guidelines, all)])]
+}
+
+/** What planning is told about rule checks: research's stand, and the rules still needing one. */
+export function ruleCoverageSection(guidelines: string, research: Pick<Research, 'checks'>): string {
+  const all = requiredRules(guidelines)
+  if (!all.length) return ''
+  const uncovered = uncoveredRules(guidelines, research.checks)
+  return `\n\nRULE CHECKS: research's checks cover ${all.length - uncovered.length} of the ${all.length} required rules and stand as the plan's; ${uncovered.length ? `the plan adds a check for each of: ${uncovered.join(', ')}` : 'the plan adds a check only where a task changes how a rule applies'}.`
 }
 
 /** The rule IDs the required guidelines define. */
@@ -206,10 +293,22 @@ export function withRuleChecks(plan: Plan, checks: Plan['checks'], missing: stri
   return { ...plan, checks: [...plan.checks, ...checks.filter((check) => rulesOf(check).some((rule) => missing.includes(rule)))] }
 }
 
-/** The problems a correction pass can fix: structural plan errors and required rules no check covers. */
-export function planIssues(args: { spec: string; guidelines: string; repo: Pick<PlanRepository, 'files' | 'tracked'>; research: Research | null; plan: Plan }): string[] {
+/** The problems a correction pass can fix: structural plan errors and required rules no check covers (not on xs, NOM-79). */
+export function planIssues(args: { spec: string; guidelines: string; repo: Pick<PlanRepository, 'files' | 'tracked'>; research: Research | null; plan: Plan; tier?: SizeTier }): string[] {
   const checks = [...(args.research?.checks ?? []), ...args.plan.checks]
-  return [...validatePlan(args.plan, args.spec, args.repo.files, args.repo.tracked), ...uncoveredRules(args.guidelines, checks).map((rule) => `Uncovered guideline: ${rule}`)]
+  return [...validatePlan(args.plan, args.spec, args.repo.files, args.repo.tracked, { ...(args.tier ? { tier: args.tier } : {}) }), ...(args.tier === 'xs' ? [] : uncoveredRules(args.guidelines, checks).map((rule) => `Uncovered guideline: ${rule}`))]
+}
+
+/** planning-lite's prompt (NOM-79): the spec, repository instructions, the packet index, the compact packet and the spec writer's exploration; no full guidelines, no source packet. */
+export function litePrompt(args: { prepared: Pick<PreparedPlan, 'spec' | 'specPath' | 'guidelines' | 'repo'>; handoff: SpecWriterHandoff; research: Research | null; guidelinesSource: string; answers?: readonly Answer[]; instructions?: string; prefix?: string }): string {
+  const { prepared, handoff, research } = args
+  const facts = research?.facts ?? handoff.exploration?.facts ?? []
+  const touches = [...(handoff.exploration?.touches ?? []), ...(research?.touches ?? []).map((touch) => touch.path)]
+  const packet = liteCompactPacket({ spec: prepared.spec, guidelines: prepared.guidelines, ruleIds: requiredRules(prepared.guidelines), files: [...new Set([...prepared.repo.files.keys(), ...prepared.repo.tracked])], facts, touches, guidelinesSource: args.guidelinesSource })
+  const index = prepared.repo.packetIndex?.(prepared.spec) ?? ''
+  const exploration = handoff.exploration ? `\n\nSPEC WRITER EXPLORATION (beyond the facts above; settled evidence, verify before relying on it):\n${JSON.stringify({ constraints: handoff.exploration.constraints, uiEvidence: handoff.exploration.uiEvidence, touches: handoff.exploration.touches })}` : ''
+  const touchList = research?.touches?.length ? `\n\nRESEARCH TOUCHES:\n${JSON.stringify(research.touches)}` : ''
+  return `${args.prefix ?? ''}BUSINESS SPEC (${prepared.specPath}):\n${prepared.spec}\n\nREPOSITORY INSTRUCTIONS:\n${prepared.repo.instructions}\n\n${index}\n\n${packet}${exploration}${touchList}${authorDecisionsSection(args.answers ?? [])}\n\n${args.instructions ?? liteInstructions}`
 }
 
 /** The MCP tools, with every successful guideline-page read kept in `pages` (once per page) for planning. */
@@ -269,7 +368,7 @@ export type PlanStatus = 'ready' | 'needs-author' | 'incomplete'
  * decision still open as the agent's recommended option; the status rule (needs-author only while a
  * decision is open) is unchanged, so a run with nothing left open is ready.
  */
-export function assessPlan(args: { spec: string; guidelines: string; repo: Pick<PlanRepository, 'gaps' | 'files' | 'tracked'>; research: Research | null; plan: Plan | null; phaseErrors: { phase: string; error: string | null }[]; uiRequired: boolean; reads: { tool: string; ok: boolean }[]; cancelled: boolean; answers?: Answer[]; takeRecommended?: boolean }): { status: PlanStatus; problems: string[]; openGaps: string[]; decisions: DecisionRecord[] } {
+export function assessPlan(args: { spec: string; guidelines: string; repo: Pick<PlanRepository, 'gaps' | 'files' | 'tracked'>; research: Research | null; plan: Plan | null; phaseErrors: { phase: string; error: string | null }[]; uiRequired: boolean; reads: { tool: string; ok: boolean }[]; cancelled: boolean; answers?: Answer[]; takeRecommended?: boolean; /** NOM-79: xs relaxes the test kinds and records the guideline checks as n/a by tier. */ tier?: SizeTier }): { status: PlanStatus; problems: string[]; openGaps: string[]; decisions: DecisionRecord[] } {
   const { spec, guidelines, repo, research, plan } = args
   // Snapshot gaps (files not indexed for size) are notes in the evidence packet, never a problem (KIT-29).
   const problems: string[] = []
@@ -288,11 +387,14 @@ export function assessPlan(args: { spec: string; guidelines: string; repo: Pick<
     const [notes, gaps] = catalogMissing ? [plan.gaps.filter((gap) => !catalogGap(gap)), plan.gaps.filter(catalogGap)] : [plan.gaps, []]
     if (notes.length) plan.notes = [...(plan.notes ?? []), ...notes.filter((note) => !(plan.notes ?? []).includes(note))]
     openGaps.push(...notes.map((gap) => `Plan gap: ${gap}`))
-    problems.push(...validatePlan(plan, spec, repo.files, repo.tracked), ...gaps.map((gap) => `Plan gap: ${gap}`))
+    problems.push(...validatePlan(plan, spec, repo.files, repo.tracked, { ...(args.tier ? { tier: args.tier } : {}) }), ...gaps.map((gap) => `Plan gap: ${gap}`))
   }
   if (catalogMissing) problems.push('UI planning requires a successful list_components MCP read')
   if (args.cancelled) problems.push('Planning cancelled')
-  for (const rule of uncoveredRules(guidelines, [...(research?.checks ?? []), ...(plan?.checks ?? [])])) problems.push(`Uncovered guideline: ${rule}`)
+  const uncovered = uncoveredRules(guidelines, [...(research?.checks ?? []), ...(plan?.checks ?? [])])
+  // XS (NOM-79): no guideline coverage check; the rules are recorded as not applicable by tier instead.
+  if (args.tier === 'xs') { if (plan && uncovered.length) plan.checks = [...plan.checks, ...tierRuleChecks(uncovered, 'xs')] }
+  else for (const rule of uncovered) problems.push(`Uncovered guideline: ${rule}`)
   const decisions = mergeDecisions([research?.decisions ?? [], plan?.decisions ?? []], args.answers ?? [], args.takeRecommended ?? false)
   if (plan) plan.decisions = decisions
   const status: PlanStatus = problems.length ? 'incomplete' : decisions.some((decision) => decision.decidedBy === 'open') ? 'needs-author' : 'ready'
@@ -344,9 +446,6 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
   const prepareMs = Date.now() - started
   const trace = modelTrace(started, options.signal)
   const models = { explore: process.env.SPEC_PLAN_EXPLORE_MODEL || 'anthropic/claude-haiku-4.5', research: process.env.SPEC_PLAN_RESEARCH_MODEL || 'anthropic/claude-opus-5.5', planning: process.env.SPEC_PLAN_MODEL || 'openai/gpt-6.1-sol' }
-  const context = planContext(prepared)
-  // Planning and repair get the packet's index, not the packet: research's facts and touches carry it.
-  const planningContext = planContext(prepared, 'index')
   let plan: Plan | null = null
   let research: Research | null = null
   const pages: GuidelinePage[] = []
@@ -359,18 +458,33 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
   // KIT-70: a cloud run never reads the codebase map; the helper's report line says why (opt-in off before cloud run).
   const map = await mapBriefForRun({ repo: input.repoPath, workDir: dir, cloud: true })
   const mapReport = map.report
+  // The size tier (NOM-79): the spec writer's, reused with its exploration, unless --size or --full-review says otherwise.
+  const handoff = await specWriterHandoff(ticketFolderFor(input.specPath))
+  const sized = planTier(spec, handoff, input.size, input.fullReview ?? false)
+  const tier = sized.tier
+  // XS with the spec writer's exploration: no explorers and no research; planning-lite starts from it.
+  const lite = tier === 'xs' && handoff.exploration !== null
+  // XS and S with the spec writer's exploration: no explorers; S still researches, from that exploration.
+  const reuse = reusesExploration(tier, handoff)
+  // The source packet is budgeted to what the change touches (NOM-79 speed): the blast radius and the spec writer's touches.
+  const handoffFacts = [...(handoff.exploration?.facts ?? []), ...facts.facts]
+  const focus = planFocus(spec, handoff.exploration?.touches ?? [])
+  const context = planContext(prepared, { source: 'packet', focus, facts: handoffFacts })
   try {
     // Explorers read the spec's areas of the repository in parallel first, so research starts from their
     // findings instead of reading everything itself. One that fails leaves its area to research.
-    const areas = repo.areas?.(spec) ?? []
+    const areas = reuse ? [] : (repo.areas?.(spec, focus) ?? [])
     if (areas.length) options.progress?.('explore')
-    const explorations = (await Promise.all(areas.map((area, index) => trace.invoke({ phase: `explore-${index + 1}`, model: models.explore, prompt: explorePrompt(context, area) }, async (signal, hooks) => {
-      const output = await structuredWithTools({ model: gateway(models.explore), system: exploreSystem, prompt: `${explorePrompt(context, area)}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: exploreSchema, tools: repo.tools, maxSteps: EXPLORE_MAX_STEPS, maxOutputTokens: 12_000, reasoning: 'low', submitName: 'submit_exploration', abortSignal: signal, ...hooks })
+    // Each explorer gets the packet of its own area's files and no rule text: it gathers evidence, it checks no rule.
+    const exploreContext = (area: ExploreArea) => planContext(prepared, { source: 'packet', rules: [], focus: area.files, facts: handoffFacts })
+    const explorations = (await Promise.all(areas.map((area, index) => trace.invoke({ phase: `explore-${index + 1}`, model: models.explore, prompt: explorePrompt(exploreContext(area), area) }, async (signal, hooks) => {
+      const output = await structuredWithTools({ model: gateway(models.explore), system: exploreSystem, prompt: `${explorePrompt(exploreContext(area), area)}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: exploreSchema, tools: repo.tools, maxSteps: EXPLORE_MAX_STEPS, maxOutputTokens: 12_000, reasoning: 'low', submitName: 'submit_exploration', abortSignal: signal, ...hooks })
       return { area: area.name, result: exploreSchema.parse(output) }
     })))).filter((exploration) => exploration !== null)
-    options.progress?.('research')
-    const prompt = researchPrompt(context, researchInstructions, renderFactsBlock(facts), explorationsSection(explorations), answers)
-    research = await trace.invoke({ phase: 'research', model: models.research, prompt }, async (signal, hooks) => {
+    if (lite) research = researchFromExploration(handoff.exploration!)
+    if (!lite) options.progress?.('research')
+    const prompt = researchPrompt(context, researchInstructions, renderFactsBlock(facts), `${explorationsSection(explorations)}${reuse ? specWriterSection(handoff) : ''}`, answers)
+    if (!lite) research = await trace.invoke({ phase: 'research', model: models.research, prompt }, async (signal, hooks) => {
       let submitted: Research | undefined
       // Until its last turn, research cannot submit checks that leave a required rule out: the
       // refusal names the missing rules and research continues. The last turn takes what it has.
@@ -409,12 +523,21 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
       if (!submitted) throw new Error('Research did not submit evidence within its turn budget')
       return withExplorations(researchSchema.parse(submitted), explorations)
     })
-    // Planning gets every page the required guidelines link to, not only the ones research
-    // chose to open: the routing table names the pages that bind every code change.
-    if (research && !options.signal?.aborted) await readLinkedGuidelines(readTools, guidelines, pages, preparation)
-    if (research && !options.signal?.aborted) {
+    // NOM-79 speed: planning no longer reads every linked guideline page in full; the guidelines section names them,
+    // research's checks carry what applies, and the read tool stays available for a page a task depends on.
+    const planned = planFocus(spec, [...(handoff.exploration?.touches ?? []), ...(research?.touches ?? []).map((touch) => touch.path)])
+    if (research && tier === 'xs' && !options.signal?.aborted) {
+      options.progress?.('planning-lite')
+      const lite = litePrompt({ prepared, handoff, research, guidelinesSource: 'the read_guideline tool', answers })
+      plan = await trace.invoke({ phase: 'planning-lite', model: models.planning, prompt: lite }, async (signal, hooks) => {
+        const output = await structuredWithTools({ model: gateway(models.planning), system: planningSystem, prompt: `${lite}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: litePlanSchema, tools: { ...repo.tools, ...readTools }, maxSteps: PLANNING_MAX_STEPS, maxOutputTokens: 12_000, reasoning: 'low', submitName: 'submit_plan', abortSignal: signal, ...hooks })
+        return litePlanToPlan(litePlanSchema.parse(output), new Set([...repo.files.keys(), ...repo.tracked]))
+      })
+    }
+    if (research && tier !== 'xs' && !options.signal?.aborted) {
       options.progress?.('planning')
-      const prompt = planningPrompt(planningContext, research, planningInstructions, pages, answers)
+      const planningContext = planContext(prepared, { source: 'index', rules: planningRules(guidelines, research), focus: planned })
+      const prompt = planningPrompt(planningContext, research, planningInstructions, pages, answers, guidelines)
       // Planning reads too (KIT-54): the repository, the guideline topics and Notion, for a fact research left out, then submits the plan.
       const planningTools: ToolSet = { ...repo.tools, ...readTools }
       const draftPlan = (phase: string, prompt: string) => trace.invoke({ phase, model: models.planning, prompt }, async (signal, hooks) => {
@@ -424,25 +547,25 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
       plan = await draftPlan('planning', prompt)
       // Correction passes: hand the plan back with the checks it failed. Keep a revision only when
       // it fails fewer of them, and stop at the first one that does not improve.
-      for (let round = 1; plan && round <= REPAIR_ROUNDS && !options.signal?.aborted; round++) {
-        const issues = planIssues({ spec, guidelines, repo, research, plan })
+      for (let round = 1; plan && round <= repairRoundsFor(tier) && !options.signal?.aborted; round++) {
+        const issues = planIssues({ spec, guidelines, repo, research, plan, tier })
         if (!issues.length) break
         options.progress?.(`repair-${round}`)
         const before = plan
-        const fix = repairPrompt(planningContext, research, before, issues, repairInstructions, pages, answers)
+        const fix = repairPrompt(repairContext(prepared, issues), research, before, issues, repairInstructions, pages, answers)
         // A correction pass submits only what it changes (planPatchSchema), merged into the plan here.
         const patch = await trace.invoke({ phase: `repair-${round}`, model: models.planning, prompt: fix }, async (signal, hooks) => {
           const output = await structuredWithTools({ model: gateway(models.planning), system: planningSystem, prompt: `${fix}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: planPatchSchema, tools: planningTools, maxSteps: PLANNING_MAX_STEPS, maxOutputTokens: 24_000, reasoning: 'medium', submitName: 'submit_plan', abortSignal: signal, ...hooks })
           return applyPlanPatch(before, planPatchSchema.parse(output))
         })
         const revised = patch
-        if (!revised || planIssues({ spec, guidelines, repo, research, plan: revised }).length >= issues.length) break
+        if (!revised || planIssues({ spec, guidelines, repo, research, plan: revised, tier }).length >= issues.length) break
         plan = revised
       }
       const missing = plan ? uncoveredRules(guidelines, [...research.checks, ...plan.checks]) : []
       if (plan && missing.length && !options.signal?.aborted) {
         options.progress?.('rule-checks')
-        const ask = ruleChecksPrompt(planningContext, research, plan, missing, pages)
+        const ask = ruleChecksPrompt(planContext(prepared, { source: 'index', rules: missing, focus: planned }), research, plan, missing, pages)
         const answer = await trace.invoke({ phase: 'rule-checks', model: models.planning, prompt: ask }, async (signal, hooks) => {
           const output = await structuredWithTools({ model: gateway(models.planning), system: planningSystem, prompt: `${ask}\n\n${CLOUD_RESEARCH_TOOLS}`, schema: ruleChecksSchema, tools: planningTools, maxSteps: PLANNING_MAX_STEPS, maxOutputTokens: 6000, reasoning: 'low', submitName: 'submit_checks', abortSignal: signal, ...hooks })
           return ruleChecksSchema.parse(output)
@@ -450,7 +573,7 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
         if (answer) plan = withRuleChecks(plan, answer.checks, missing)
       }
     }
-    const { status, problems, openGaps, decisions } = assessPlan({ spec, guidelines, repo, research, plan, phaseErrors: trace.phases.filter((phase) => !phase.phase.startsWith('explore-')), uiRequired, reads: mcp.reads, cancelled: options.signal?.aborted === true, answers, takeRecommended: input.takeRecommended ?? false })
+    const { status, problems, openGaps, decisions } = assessPlan({ spec, guidelines, repo, research, plan, phaseErrors: trace.phases.filter((phase) => !phase.phase.startsWith('explore-')), uiRequired, reads: mcp.reads, cancelled: options.signal?.aborted === true, answers, takeRecommended: input.takeRecommended ?? false, tier })
     const runStatus: RunStatus = status
     const reviewMs = Date.now() - started - prepareMs
     const exportStarted = Date.now()
@@ -474,8 +597,8 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
         : runStatus === 'needs-author' ? `${openCount} decision${openCount === 1 ? '' : 's'} open: ${join(dir, 'trace', 'decisions.md')}`
           : (problems[0] ?? null)
       const reasonCode = null
-      return { 'run-analysis.md': `${analysis.markdown}\n\n${mapReport}\n`, 'trace/review.json': JSON.stringify({ status: runStatus, reason, reasonCode, problems, openGaps, decisions, input, repoCommit: repo.commit, repoDirty: repo.dirty, codebaseMap: mapReport, reviewFacts: { included: facts.included, reason: facts.reason }, models, phases: trace.phases, mcp: mcp.sources, mcpReads: mcp.reads, prepareMs, reviewMs, exportMs, totalMs, reportedCostUsd }, null, 2) }
+      return { 'run-analysis.md': `${analysis.markdown}\n\n${tierLine(sized)}\n\n${mapReport}\n`, 'trace/review.json': JSON.stringify({ status: runStatus, sizeTier: sized, reason, reasonCode, problems, openGaps, decisions, input, repoCommit: repo.commit, repoDirty: repo.dirty, codebaseMap: mapReport, reviewFacts: { included: facts.included, reason: facts.reason }, models, phases: trace.phases, mcp: mcp.sources, mcpReads: mcp.reads, prepareMs, reviewMs, exportMs, totalMs, reportedCostUsd }, null, 2) }
     })
-    return { status, dir, problems, openGaps, decisions, prepareMs, reviewMs, totalMs, reportedCostUsd }
+    return { status, dir, problems, openGaps, decisions, prepareMs, reviewMs, totalMs, reportedCostUsd, sizeTier: tier }
   } finally { await mcp.close() }
 }

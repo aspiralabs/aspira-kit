@@ -1,11 +1,28 @@
-import { SETTLED_DECISIONS_RULE, applyAnswers, normalizeQuestion, openDecisions, parseDecisionsList, takenDecision, type Answer, type DecisionRecord, type DecisionsListItem } from '@aspiralabs/ai/common/lib/decisions'
-import { applyEdits, openGapsOf, checkContract, checkedRuleIds, lenses, lensRules, reviewSchema, ruleIds, synthesisSchema, validateReview, type Finding, type Review, type Synthesis, type Lens } from './review.ts'
+import { SETTLED_DECISIONS_RULE, applyAnswers, normalizeQuestion, openDecisions, parseDecisionsList, takeRecommendedGuarded, type Answer, type DecisionRecord, type DecisionsListItem } from '@aspiralabs/ai/common/lib/decisions'
+import { renderCompactPacket } from '@aspiralabs/ai/common/lib/packet'
+import type { RiskKind, SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
+import { applyEdits, openGapsOf, checkContract, checkedRuleIds, criticInstructions, criticLensRules, criticSchema, lenses, lensRules, reviewSchema, reviewSeats, ruleIds, synthesisSchema, validateReview, type Critic, type Finding, type Review, type ReviewSeats, type Synthesis, type Lens } from './review.ts'
 
 /** `attempt` 2 is the one send-back of a phase whose output broke a rule the run checks (SCOOP-7): the prompt carries the refused output and its problems. `attempt` 3 asks a review phase once more for only the assigned rules it still has no checks row for (KIT-81). */
 export type Request = { phase: string; prompt: string; signal: AbortSignal; attempt?: number }
 export type Call = (request: Request) => Promise<unknown>
 /** `answers`: what the author ticked in the previous run's trace/decisions.md; a matching open decision is recorded as theirs. `takeRecommended`: every decision still open is taken as the agent's recommended option instead of waiting on the author (F10). */
-export type Input = { spec: string; guidelines: string; context: string; uiRequired: boolean; answers?: Answer[]; takeRecommended?: boolean }
+export type Input = {
+  spec: string; guidelines: string; context: string; uiRequired: boolean; answers?: Answer[]; takeRecommended?: boolean
+  /** The size tier (NOM-79): which seats run (reviewSeats). Absent: the full path, as before tiers. */
+  tier?: SizeTier
+  /** The risk areas explore flagged: they pick the m lenses and turn on the critic's safety check. */
+  risks?: RiskKind[]
+  /** The idea the spec was written from: the critic traces every Feature to it. */
+  idea?: string
+  /**
+   * The compact packet's sources (NOM-79). Given, every review phase gets the compact packet (the
+   * groomed decisions, explore facts, the touched areas' paths and only its own rules' guideline text)
+   * instead of the full REQUIRED GUIDELINES, and `readContext` (the phase that reads first: research,
+   * critic) or `indexContext` (phases that build on it: the lenses) instead of `context`.
+   */
+  compact?: { decisions: string[]; facts: string[]; files: string[]; areas: string[]; guidelinesSource?: string; readContext: string; indexContext: string }
+}
 
 /** The body of the spec's `## Decisions` section, up to the next heading of level 2 or shallower; empty when there is none. */
 function decisionsSectionOf(spec: string): string {
@@ -41,24 +58,43 @@ export function authorDecisionsOf(spec: string, synthesis: Synthesis | null, ans
 
 const rev = (n: number) => `REV-${String(n).padStart(3, '0')}`
 
-/** The rules a phase must report a checks row for: a lens its assigned rules, research every rule no lens owns; only rules the guidelines hold. */
-export function assignedRules(phase: string, guidelines: string): string[] {
+/**
+ * The rules a phase must report a checks row for: a lens its assigned rules, research every rule no
+ * running lens owns, the critic REV-001 and its lens rules (criticLensRules); only rules the guidelines
+ * hold. `seats` (NOM-79): the seats this tier runs; absent, every lens runs, as before tiers.
+ */
+export function assignedRules(phase: string, guidelines: string, seats?: ReviewSeats, critic: { risky?: boolean; uiRequired?: boolean } = {}): string[] {
   const present = ruleIds(guidelines)
-  if (phase in lensRules) return lensRules[phase as Lens].map(rev).filter((id) => present.includes(id))
-  const owned = new Set(Object.values(lensRules).flat().map(rev))
+  const running = seats?.lenses ?? (Object.keys(lensRules) as Lens[])
+  if (phase in lensRules) return running.includes(phase as Lens) ? lensRules[phase as Lens].map(rev).filter((id) => present.includes(id)) : []
+  if (phase === 'critic') {
+    const owned = new Set(running.flatMap((lens) => lensRules[lens]).map(rev))
+    return [rev(1), ...criticLensRules(critic).map(rev)].filter((id) => present.includes(id) && !owned.has(id))
+  }
+  const owned = new Set(running.flatMap((lens) => lensRules[lens]).map(rev))
   return phase === 'research' ? present.filter((id) => !owned.has(id)) : []
 }
 
 /** The assigned rules a review's checks rows leave out. */
-export function missingRules(phase: string, guidelines: string, output: Review): string[] {
+export function missingRules(phase: string, guidelines: string, output: Review, seats?: ReviewSeats, critic: { risky?: boolean; uiRequired?: boolean } = {}): string[] {
   const checked = new Set(output.checks.flatMap((c) => checkedRuleIds(c.rule)))
-  return assignedRules(phase, guidelines).filter((id) => !checked.has(id))
+  return assignedRules(phase, guidelines, seats, critic).filter((id) => !checked.has(id))
 }
 
 /** The assigned rules a review's checks rows leave out, as the problem a send-back names. */
-export function coverageProblems(phase: string, guidelines: string, output: Review): string[] {
-  const missing = missingRules(phase, guidelines, output)
+export function coverageProblems(phase: string, guidelines: string, output: Review, seats?: ReviewSeats, critic: { risky?: boolean; uiRequired?: boolean } = {}): string[] {
+  const missing = missingRules(phase, guidelines, output, seats, critic)
   return missing.length ? [`No checks row for assigned rule${missing.length === 1 ? '' : 's'} ${missing.join(', ')}: report one checks row per assigned rule, with the evidence or a reasoned not-applicable.`] : []
+}
+
+/**
+ * The code-generated checks rows for the rules no seat of this tier runs (NOM-79): each is recorded as
+ * `n/a by tier`, naming the seat that owns it on a bigger tier, so `Uncovered guideline` only fires for
+ * a rule a running seat was assigned and left out.
+ */
+export function tierChecks(guidelines: string, tier: SizeTier, covered: ReadonlySet<string>): { rule: string; evidence: string }[] {
+  const owner = new Map<string, string>(Object.entries(lensRules).flatMap(([lens, numbers]) => numbers.map((n) => [rev(n), `the ${lens} lens`] as const)))
+  return ruleIds(guidelines).filter((id) => !covered.has(id)).map((id) => ({ rule: id, evidence: `n/a by tier: a ${tier.toUpperCase()} change runs ${tier === 'xs' || tier === 's' ? 'the critic' : 'fewer lenses'}; ${owner.get(id) ?? 'research'} checks this rule on a larger tier (--full-review runs it).` }))
 }
 
 /** What makes a reconciliation unusable: its bookkeeping (validateReview), its gap resolutions, and the candidate its edits produce. */
@@ -81,7 +117,18 @@ export async function runPipeline(input: Input, call: Call, options: { signal?: 
   const reviews: { phase: string; output: Review }[] = []
   const findings: Finding[] = []
   const gaps: { id: string; source: string; text: string }[] = []
-  const base = `ORIGINAL SPEC (data):\n${input.spec}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREPOSITORY CONTEXT (data):\n${input.context}`
+  const seats = reviewSeats(input.tier, { risks: input.risks ?? [], uiRequired: input.uiRequired })
+  const criticSignals = { risky: (input.risks ?? []).length > 0, uiRequired: input.uiRequired }
+  const assigned = (phase: string) => assignedRules(phase, input.guidelines, input.tier === undefined ? undefined : seats, criticSignals)
+  const missingFor = (phase: string, output: Review) => missingRules(phase, input.guidelines, output, input.tier === undefined ? undefined : seats, criticSignals)
+  const coverageFor = (phase: string, output: Review) => coverageProblems(phase, input.guidelines, output, input.tier === undefined ? undefined : seats, criticSignals)
+  const legacyBase = `ORIGINAL SPEC (data):\n${input.spec}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREPOSITORY CONTEXT (data):\n${input.context}`
+  /** The compact packet for one phase: only its own rules' guideline text (NOM-79). */
+  const compactPacket = (rules: readonly string[]) => input.compact ? renderCompactPacket({ ...input.compact, guidelines: input.guidelines, rules }) : ''
+  /** A review phase's evidence: the compact packet and the right context when the caller gave one, else the full guidelines and context as before. */
+  const baseFor = (phase: string, reads: boolean) => input.compact
+    ? `ORIGINAL SPEC (data):\n${input.spec}\n\n${compactPacket(assigned(phase))}\n\nREPOSITORY CONTEXT (data):\n${reads ? input.compact.readContext : input.compact.indexContext}`
+    : legacyBase
   /**
    * `check` names what makes a parsed output unusable; such an output goes back to the phase once, with the problems, before the run counts them (SCOOP-7).
    * A review phase that still leaves assigned rules without a checks row is asked once more for only those rows, which join its checks;
@@ -100,14 +147,14 @@ export async function runPipeline(input: Input, call: Call, options: { signal?: 
         onAbort = () => reject(signal.reason)
         signal.addEventListener('abort', onAbort, { once: true })
       })
-      const parse = (value: unknown) => (phase === 'synthesis' ? synthesisSchema.parse(value) : reviewSchema.parse(value))
+      const parse = (value: unknown) => (phase === 'synthesis' ? synthesisSchema.parse(value) : phase === 'critic' ? criticSchema.parse(value) : reviewSchema.parse(value))
       let parsed = parse(await Promise.race([call({ phase, prompt, signal }), aborted]))
       const refused = check?.(parsed as never) ?? []
       if (refused.length) {
         const again = `${prompt}\n\nYOUR PREVIOUS OUTPUT WAS SENT BACK (data):\n${JSON.stringify(parsed)}\n\nIt has these problems:\n${refused.map((p) => `- ${p}`).join('\n')}\n\nReturn the whole output again with only these problems fixed; keep everything else as it was.`
         parsed = parse(await Promise.race([call({ phase, prompt: again, signal, attempt: 2 }), aborted]))
       }
-      const missing = phase === 'synthesis' ? [] : missingRules(phase, input.guidelines, parsed as Review)
+      const missing = phase === 'synthesis' ? [] : missingFor(phase, parsed as Review)
       if (missing.length) {
         const only = `${prompt}\n\nYOUR OUTPUT HAS NO CHECKS ROW FOR: ${missing.join(', ')}.\n\nReturn checks rows for only these rules, one row per rule naming it: the evidence, or a one-line reason it does not apply to this spec. A rule that does not apply still needs its own row. Return facts, findings, uiEvidence and gaps as [].`
         const extra = reviewSchema.parse(await Promise.race([call({ phase, prompt: only, signal, attempt: 3 }), aborted]))
@@ -130,19 +177,44 @@ export async function runPipeline(input: Input, call: Call, options: { signal?: 
     output.findings.forEach((finding, i) => findings.push({ ...finding, id: `${prefix}${i + 1}` }))
     for (const text of output.gaps) gaps.push({ id: `G${gaps.length + 1}`, source: phase, text })
   }
-  const initial = await invoke('research', `${base}\n\n${SETTLED_DECISIONS_RULE}\n\nResearch and raise the initial findings from the supplied source packet and repository instructions. When this phase has tools, use them to check a fact the packet lacks (the repository, a Notion page or database the guidelines point to, public documentation) before raising a gap; without tools, record the gap for the specialists, who have them. Do not raise a gap merely because UI docs or specialist-owned checks await that phase; record concrete repository uncertainties for the relevant specialists. Check whether observed bounds on the CURRENT producer contradict the intended complete list, even if a new endpoint is proposed. Raise the cap and the required over-cap completeness outcome explicitly when applicable. Your formal check is REV-001 plus any rules not covered by the specialist lenses. Checks require concrete evidence or a reasoned not-applicable statement. The specialist audit will finish the detailed rule coverage. Preserve high-value facts for specialists: call paths, prerequisites, all consumers, state fields/transitions, auth siblings, shared component callers and gotchas. Return compact facts and findings; no essay or files. Identify broken/missing acceptance contract as a finding.`, (output: Review) => coverageProblems('research', input.guidelines, output)) as Review | null
+  const initial = !seats.research ? null : await invoke('research', `${baseFor('research', true)}\n\n${SETTLED_DECISIONS_RULE}\n\nResearch and raise the initial findings from the supplied source packet and repository instructions. When this phase has tools, use them to check a fact the packet lacks (the repository, a Notion page or database the guidelines point to, public documentation) before raising a gap; without tools, record the gap for the specialists, who have them. Do not raise a gap merely because UI docs or specialist-owned checks await that phase; record concrete repository uncertainties for the relevant specialists. Check whether observed bounds on the CURRENT producer contradict the intended complete list, even if a new endpoint is proposed. Raise the cap and the required over-cap completeness outcome explicitly when applicable. Your formal check is REV-001 plus any rules not covered by the specialist lenses. Checks require concrete evidence or a reasoned not-applicable statement. The specialist audit will finish the detailed rule coverage. Preserve high-value facts for specialists: call paths, prerequisites, all consumers, state fields/transitions, auth siblings, shared component callers and gotchas. Return compact facts and findings; no essay or files. Identify broken/missing acceptance contract as a finding.`, (output: Review) => coverageFor('research', output)) as Review | null
   if (initial) collect('research', 'R', initial)
   const initialEvidence = JSON.stringify({ facts: initial?.facts, checks: initial?.checks, gaps: initial?.gaps, findings })
   if (!options.signal?.aborted) {
-    const outputs = await Promise.all(Object.entries(lenses).map(async ([lens, scope]) => ({ lens, output: await invoke(lens, `${base}\n\nINITIAL RESEARCH:\n${initialEvidence}\n\n${SETTLED_DECISIONS_RULE}\n\nYour independent lens: ${scope}\nAssigned formal rules: ${lensRules[lens as Lens].map(rev).join(', ')}. Report one checks row per assigned rule present in the guidelines; a rule that does not apply to this spec still needs its own row, with a one-line reason it does not apply. Run your assigned checks deeply; other reviewers own the other rules. Verify relevant initial findings AND search for omissions independently. After your assigned checks, close the initial research's gaps that fall in your lens and that your tools can reach (a repository file, a Notion page or database, public documentation when you have a web tool): record what you found in facts, naming the source. Leave the rest open; an open gap goes to the approver and is never a failure, so spend no tool round chasing one outside your lens. Do not repeat an initial finding unless your correction adds a missing constraint or contradicts it; confirmations belong in checks. Only raise gaps for missing evidence in your OWN assigned checks, not work owned by another lens. Missing future implementation is not a gap when its prerequisite spec states it is unshipped; instead raise the sequencing issue as a finding. Keep the full original spec in view. Do not rewrite or mediate. Return compact structured findings, checks, facts, gaps and UI evidence.`, (output: Review) => coverageProblems(lens, input.guidelines, output)) as Review | null })))
-    outputs.forEach(({ lens, output }, i) => { if (output) collect(lens, `S${i + 1}-`, output) })
+    // Each lens keeps its place in the full lens order for its finding ids (S4- is always behavior), whichever lenses the tier runs.
+    const running = Object.entries(lenses).map(([lens, scope], index) => ({ lens, scope, index })).filter(({ lens }) => seats.lenses.includes(lens as Lens))
+    const evidenceBlock = seats.research ? `INITIAL RESEARCH:\n${initialEvidence}` : 'INITIAL RESEARCH: none at this size tier; the critic reconciles after you.'
+    const outputs = await Promise.all(running.map(async ({ lens, scope, index }) => ({ lens, index, output: await invoke(lens, `${baseFor(lens, !seats.research)}\n\n${evidenceBlock}\n\n${SETTLED_DECISIONS_RULE}\n\nYour independent lens: ${scope}\nAssigned formal rules: ${lensRules[lens as Lens].map(rev).join(', ')}. Report one checks row per assigned rule present in the guidelines; a rule that does not apply to this spec still needs its own row, with a one-line reason it does not apply. Run your assigned checks deeply; other reviewers own the other rules. Verify relevant initial findings AND search for omissions independently. After your assigned checks, close the initial research's gaps that fall in your lens and that your tools can reach (a repository file, a Notion page or database, public documentation when you have a web tool): record what you found in facts, naming the source. Leave the rest open; an open gap goes to the approver and is never a failure, so spend no tool round chasing one outside your lens. Do not repeat an initial finding unless your correction adds a missing constraint or contradicts it; confirmations belong in checks. Only raise gaps for missing evidence in your OWN assigned checks, not work owned by another lens. Missing future implementation is not a gap when its prerequisite spec states it is unshipped; instead raise the sequencing issue as a finding. Keep the full original spec in view. Do not rewrite or mediate. Return compact structured findings, checks, facts, gaps and UI evidence.`, (output: Review) => coverageFor(lens, output)) as Review | null })))
+    outputs.forEach(({ lens, index, output }) => { if (output) collect(lens, `S${index + 1}-`, output) })
+  }
+  // XS/S (NOM-79): one critic reviews and reconciles in one phase. Its output is split into a review
+  // (findings C1, C2, ...) and a synthesis, so everything after reads it as the full path's.
+  let critic: Critic | null = null
+  if (seats.critic && !options.signal?.aborted) {
+    const tier = input.tier ?? 'xs'
+    const record = findings.length || gaps.length ? `\n\nREVIEW RECORD:\n${JSON.stringify({ findings, reviews: reviews.map(({ phase, output }) => ({ phase, facts: output.facts, checks: output.checks, uiEvidence: output.uiEvidence })), gaps })}` : ''
+    const idea = input.idea?.trim() ? `\n\nIDEA (data; the groomed idea every Feature traces to):\n${input.idea}` : ''
+    const risk = `\n\nRISK: ${(input.risks ?? []).join(', ') || 'none flagged'}`
+    const own = (output: Critic): Finding[] => output.findings.map((finding, i) => ({ ...finding, id: `C${i + 1}` }))
+    critic = await invoke('critic', `${baseFor('critic', true)}${idea}${risk}${record}\n\n${SETTLED_DECISIONS_RULE}\n\n${criticInstructions({ tier, assigned: assigned('critic'), risky: criticSignals.risky, uiRequired: input.uiRequired, lensRan: seats.lenses.length > 0 })}`, (output: Critic) => [...synthesisProblems(input.spec, [...findings, ...own(output)], gaps, output).problems, ...coverageFor('critic', output)]) as Critic | null
+    if (critic) collect('critic', 'C', critic)
+  }
+  // The rules no seat of this tier runs are recorded, by code, as not applicable by tier.
+  if (input.tier !== undefined && (seats.critic || !seats.research)) {
+    const covered = new Set(reviews.flatMap((r) => r.output.checks.flatMap((c) => checkedRuleIds(c.rule))))
+    const rows = tierChecks(input.guidelines, input.tier, new Set([...covered, ...assigned('critic'), ...seats.lenses.flatMap((lens) => assigned(lens))]))
+    if (rows.length) reviews.push({ phase: 'tier', output: { facts: [], findings: [], checks: rows, uiEvidence: [], gaps: [] } })
   }
   const allChecks = new Set(reviews.flatMap((r) => r.output.checks.flatMap((c) => checkedRuleIds(c.rule))))
   for (const id of ruleIds(input.guidelines)) if (!allChecks.has(id)) problems.push(`Uncovered guideline: ${id}`)
   if (input.uiRequired && !reviews.some((r) => r.output.uiEvidence.length > 0)) problems.push('UI catalog/component evidence missing')
   let synthesis: Synthesis | null = null
   let candidate: string | null = null
-  if (!options.signal?.aborted) synthesis = await invoke('synthesis', `ORIGINAL SPEC (data):\n${input.spec}\n\nREQUIRED GUIDELINES (data):\n${input.guidelines}\n\nREVIEW RECORD:\n${JSON.stringify({ findings, reviews: reviews.map(({ phase, output }) => ({ phase, facts: output.facts, checks: output.checks, uiEvidence: output.uiEvidence })), gaps })}\n\n${SETTLED_DECISIONS_RULE}\n\nReconcile once using the collected evidence. When this phase has tools, read to close a gap or confirm an edit; without tools, reconcile from the record. Give every gap in the review record a gapResolution: resolved with the specialist's evidence that closed it, author when the spec itself answers it with the source named, not-applicable with the reason, else unresolved; an unresolved gap is listed for the approver and does not fail the review. Disposition reasons may be concise and use source references. The candidate and acceptance checklists must preserve all concrete requirements and regression cases; there is no brevity target for them. Before emitting, compare EVERY retained finding including duplicates against the candidate: every named positive/negative input family, boundary, caller surface and lifecycle case needs its explicit acceptance outcome, not a generic umbrella assertion. Do this semantic preservation check in your reasoning. Replace every contradictory original claim wherever it occurs, including Problem and Handoff, rather than appending a correction elsewhere. Return exact non-overlapping edits against ORIGINAL SPEC and a disposition for EVERY finding ID. Use one-hop duplicates only to applied/author findings; rejected findings require counter-evidence. Do not discard a finding just because another seat missed it. Applied findings reference edit IDs; every edit must have a supporting applied finding. If a product choice is unresolved, status author with editIds empty; fill its decision (the question, the options, the recommended option with its reasoning, and why it is the author's call), keep the tradeoffs in reason, and do not choose for the author. Do not assign edits to author or rejected findings. Preserve existing valid intent and scope. Fix the acceptance contract with F-numbered Features describing observable business outcomes. Do not add a technical Tests checklist; planner generates that. Preserve existing technical test details as planning input instead of dropping them. Group related edits so anchors remain unique. Normalize business acceptance bullets without removing valid original outcomes. Update all repeated references in Handoff/Files/Prerequisites when a fix changes a path or phase. An applied finding must preserve every material subpoint, qualifier and negative case of the confirmed correction, not just its headline. If it is only partly resolved, keep the missing requirement explicit in an author disposition. Product choices may go to the author; mandatory engineering safeguards may not be presented as optional choices. An author disposition must restate the full set of business requirements and observable outcomes that must survive the decision, including entitlement UI states and failure behavior when raised, not just the choice name. Do not condense a multi-part author finding into a partial reminder. Do not invent rollout thresholds or schema enum values. Avoid rewriting unrelated prose. For EVERY G-numbered evidence gap return a gapResolutions entry. Resolve it only if another reviewer supplies the missing evidence; cite that evidence. Status author when the ORIGINAL SPEC itself answers the gap with the source named (a document title, a URL, an execution or file id) and the fact quoted: the author verified it where this review cannot (the web, Notion, a cloud account); evidence is the spec's own words with that source, and the answer is kept in the candidate. Not-applicable requires a specific reason (for example a future dependency with known unshipped status or an author choice already retained). An unresolved gap and an author-resolved gap are both listed for the human who approves the spec; never mark a gap resolved on thin evidence to clear it. No transcript or extra prose.`, (output: Synthesis) => synthesisProblems(input.spec, findings, gaps, output).problems) as Synthesis | null
+  if (critic) synthesis = { edits: critic.edits, gapResolutions: critic.gapResolutions, dispositions: critic.dispositions }
+  // The reconciliation's guidelines with the compact packet: only the rules the findings and checks name.
+  const synthesisRules = [...new Set([...checkedRuleIds(JSON.stringify(findings)), ...reviews.flatMap((r) => r.output.checks.flatMap((c) => checkedRuleIds(c.rule)))])].filter((id) => ruleIds(input.guidelines).includes(id))
+  const synthesisGuidelines = input.compact ? compactPacket(synthesisRules) : `REQUIRED GUIDELINES (data):\n${input.guidelines}`
+  if (seats.synthesis && !options.signal?.aborted) synthesis = await invoke('synthesis', `ORIGINAL SPEC (data):\n${input.spec}\n\n${synthesisGuidelines}\n\nREVIEW RECORD:\n${JSON.stringify({ findings, reviews: reviews.map(({ phase, output }) => ({ phase, facts: output.facts, checks: output.checks, uiEvidence: output.uiEvidence })), gaps })}\n\n${SETTLED_DECISIONS_RULE}\n\nReconcile once using the collected evidence. When this phase has tools, read to close a gap or confirm an edit; without tools, reconcile from the record. Give every gap in the review record a gapResolution: resolved with the specialist's evidence that closed it, author when the spec itself answers it with the source named, not-applicable with the reason, else unresolved; an unresolved gap is listed for the approver and does not fail the review. Disposition reasons may be concise and use source references. The candidate and acceptance checklists must preserve all concrete requirements and regression cases; there is no brevity target for them. Before emitting, compare EVERY retained finding including duplicates against the candidate: every named positive/negative input family, boundary, caller surface and lifecycle case needs its explicit acceptance outcome, not a generic umbrella assertion. Do this semantic preservation check in your reasoning. Replace every contradictory original claim wherever it occurs, including Problem and Handoff, rather than appending a correction elsewhere. Return exact non-overlapping edits against ORIGINAL SPEC and a disposition for EVERY finding ID. Use one-hop duplicates only to applied/author findings; rejected findings require counter-evidence. Do not discard a finding just because another seat missed it. Applied findings reference edit IDs; every edit must have a supporting applied finding. If a product choice is unresolved, status author with editIds empty; fill its decision (the question, the options, the recommended option with its reasoning, and why it is the author's call), keep the tradeoffs in reason, and do not choose for the author. Do not assign edits to author or rejected findings. Preserve existing valid intent and scope. Fix the acceptance contract with F-numbered Features describing observable business outcomes. Do not add a technical Tests checklist; planner generates that. Preserve existing technical test details as planning input instead of dropping them. Group related edits so anchors remain unique. Normalize business acceptance bullets without removing valid original outcomes. Update all repeated references in Handoff/Files/Prerequisites when a fix changes a path or phase. An applied finding must preserve every material subpoint, qualifier and negative case of the confirmed correction, not just its headline. If it is only partly resolved, keep the missing requirement explicit in an author disposition. Product choices may go to the author; mandatory engineering safeguards may not be presented as optional choices. An author disposition must restate the full set of business requirements and observable outcomes that must survive the decision, including entitlement UI states and failure behavior when raised, not just the choice name. Do not condense a multi-part author finding into a partial reminder. Do not invent rollout thresholds or schema enum values. Avoid rewriting unrelated prose. For EVERY G-numbered evidence gap return a gapResolutions entry. Resolve it only if another reviewer supplies the missing evidence; cite that evidence. Status author when the ORIGINAL SPEC itself answers the gap with the source named (a document title, a URL, an execution or file id) and the fact quoted: the author verified it where this review cannot (the web, Notion, a cloud account); evidence is the spec's own words with that source, and the answer is kept in the candidate. Not-applicable requires a specific reason (for example a future dependency with known unshipped status or an author choice already retained). An unresolved gap and an author-resolved gap are both listed for the human who approves the spec; never mark a gap resolved on thin evidence to clear it. No transcript or extra prose.`, (output: Synthesis) => synthesisProblems(input.spec, findings, gaps, output).problems) as Synthesis | null
   if (synthesis) {
     const checked = synthesisProblems(input.spec, findings, gaps, synthesis)
     problems.push(...checked.problems)
@@ -154,8 +226,10 @@ export async function runPipeline(input: Input, call: Call, options: { signal?: 
   const { decisions: decided, settledByAuthor, unparsedDecisionItems } = authorDecisionsOf(input.spec, synthesis, input.answers)
   // With take-recommended, record open decisions with takenDecision before the status is computed,
   // so status is ready when nothing else is open (F10).
-  const authorDecisions = input.takeRecommended ? decided.map((decision) => (decision.decidedBy === 'open' ? takenDecision(decision.id, decision) : decision)) : decided
+  // A decision whose recommended option adds scope is never taken: it is a follow-up (NOM-79).
+  const guarded = input.takeRecommended ? takeRecommendedGuarded(decided) : { decisions: decided, followUps: [] as DecisionRecord[] }
+  const authorDecisions = guarded.decisions
   const status = problems.length ? 'incomplete' : openDecisions(authorDecisions).length ? 'needs-author' : 'ready'
-  return { status, problems, authorDecisions, settledByAuthor, unparsedDecisionItems, findings, reviews, gaps, openGaps, synthesis, candidate, phases, reviewMs: Date.now() - started }
+  return { status, problems, authorDecisions, followUps: guarded.followUps, settledByAuthor, unparsedDecisionItems, findings, reviews, gaps, openGaps, synthesis, candidate, phases, reviewMs: Date.now() - started, tier: input.tier ?? null, seats, unlinkedFeatures: critic?.unlinkedFeatures ?? [] }
 }
 export type PipelineResult = Awaited<ReturnType<typeof runPipeline>>

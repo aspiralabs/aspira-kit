@@ -1,3 +1,4 @@
+import { parseSizeFlag } from '@aspiralabs/ai/common/lib/size-tier'
 import { existsSync } from 'node:fs'
 import { copyFile, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -31,7 +32,7 @@ async function recordSpecReviewedEditedAt(folder: string, exportDir: string): Pr
 // In Review: Spec the step reruns the review on the answered spec (KIT-48), with no move. --verify is
 // the last step: ticket.md must show what the end stage expected. --finish exports what exists as
 // incomplete. Every step names the agent package that ran (`agent`), and an export records it in its trace.
-const usage = 'Usage: pnpm run write:local --repo <absolute-repo> (--ticket [ID | URL] | --no-ticket <absolute-idea>) [--guidelines FILE] [--packet FILE] [--output DIR] [--force-pull] [--verify] [--finish] [--parent-run RUN:NONCE] [--attach JSON]'
+const usage = 'Usage: pnpm run write:local --repo <absolute-repo> (--ticket [ID | URL] | --no-ticket <absolute-idea>) [--guidelines FILE] [--packet FILE] [--output DIR] [--force-pull] [--verify] [--finish] [--take-recommended] [--size xs|s|m|l] [--full-review] [--parent-run RUN:NONCE] [--attach JSON]'
 const SKILL = 'spec-writer' as const
 
 /** The session usage report of a --local hand run: <export>/trace/session-usage.json (KIT-19, F9). */
@@ -52,8 +53,9 @@ let driverArgs: DriverTicketArgs = {}
 try {
   const { values, positionals } = parseUsage(() => parseArgs({
     allowPositionals: true,
-    options: { repo: { type: 'string' }, ticket: { type: 'string' }, 'no-ticket': { type: 'string' }, guidelines: { type: 'string' }, output: { type: 'string' }, 'force-pull': { type: 'boolean' }, verify: { type: 'boolean' }, finish: { type: 'boolean' }, 'take-recommended': { type: 'boolean' }, 'parent-run': { type: 'string' }, attach: { type: 'string' }, packet: { type: 'string' } },
+    options: { repo: { type: 'string' }, ticket: { type: 'string' }, 'no-ticket': { type: 'string' }, guidelines: { type: 'string' }, output: { type: 'string' }, 'force-pull': { type: 'boolean' }, verify: { type: 'boolean' }, finish: { type: 'boolean' }, 'take-recommended': { type: 'boolean' }, 'parent-run': { type: 'string' }, attach: { type: 'string' }, packet: { type: 'string' }, size: { type: 'string' }, 'full-review': { type: 'boolean' } },
   }))
+  const size = parseUsage(() => parseSizeFlag(values.size))
   if (values.repo === undefined || positionals.length > 0 || (values.ticket !== undefined && values['no-ticket'] !== undefined)) throw new UsageError(usage)
   const repo = values.repo
   context = { skill: SKILL, repo }
@@ -82,6 +84,7 @@ try {
         ...(outputDir === undefined ? {} : { outputDir }),
         ...(values.packet === undefined ? {} : { packetPath: values.packet }),
         finish: values.finish === true, takeRecommended: values['take-recommended'] === true,
+        ...(size === undefined ? {} : { size }), ...(values['full-review'] === true ? { fullReview: true } : {}),
       })
       if (!result.pending) await recordAgentVersion(result.dir, agent)
       if (!result.pending) {
