@@ -22,7 +22,9 @@ WRITE SCOPE (the only files you may create or modify):
 plus, for a tests task, new test-only support files (fixtures, sample data, helpers) beside those test files.
 If finishing needs any other file (a barrel export, a manifest, a shared type, a config), STOP and report it as a blocker. Do not edit it.
 
-Process: write the planned tests first, run the task's test command, and confirm they fail for the planned reason. Then implement and run the task commands until they pass. Run typecheck/lint scoped to your files.
+Verification budget: <the targeted commands for these tasks, to run; and the suite-wide commands the orchestrator runs once at the end, not to run>
+
+Process: write the planned tests first, run the task's test command (its targeted form from the budget), and confirm they fail for the planned reason. Then implement and run the task's targeted commands until they pass. Run typecheck/lint scoped to your files. Do not run a suite-wide command the budget defers.
 
 Never: run git commands that change state (add, commit, stash, checkout, reset, restore), install or remove packages, run formatters or fixers across the whole repo, touch files outside your scope, add lint/type suppressions or skip tests, or change a planned assertion.
 
@@ -131,6 +133,9 @@ Report, in this shape:
 - WRITE SCOPE (the only files you may create or modify):
   - src/badge.test.ts
   - src/badge.ts
+- Verification budget (the driver's, from the task commands):
+  - Run these for red and green:
+    - `vitest src/badge.test.ts` (P2, P4)
 
 ## Output schema
 

@@ -149,7 +149,7 @@ async function prompts(made: Awaited<ReturnType<typeof fixture>>): Promise<Recor
 
 const golden = (name: string) => `../../__goldens__/${name}.txt`
 
-describe('F1: the orchestrator and worker prompt files are byte-identical for the three configs (goldens recorded at 7797a62)', () => {
+describe('F1: the orchestrator and worker prompt files are byte-identical for the three configs (goldens recorded at 7797a62, re-recorded for the SCOOP-66 compact packet and verification budget)', () => {
   it.each(Object.keys(CONFIGS))('writes the prompt files under the %s config', async (name) => {
     const written = await prompts(await fixture(CONFIGS[name]!))
     expect(Object.keys(written)).toEqual(['plan', 'parallelize', 'wave-1-A', 'wave-1-B'])

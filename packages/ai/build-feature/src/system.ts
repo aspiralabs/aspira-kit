@@ -9,9 +9,7 @@
 // `system` below against a temp repository with a fake gh on PATH.
 
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { defaultSeams, isolate, teardown, type IsolateResult, type TeardownResult } from '@aspiralabs/ai/isolation'
 import type { PrChecks } from '@aspiralabs/ai/common/lib/pr-step'
 
@@ -140,25 +138,8 @@ export const isolateWorktree = (input: IsolationInput): Promise<IsolateResult> =
 /** Delete what the kit made for the ticket's worktree (the folder itself stays). Never throws. */
 export const teardownWorktree = (input: IsolationInput): Promise<TeardownResult> => teardown({ ...input, seams: defaultSeams(input.env), home: homedir(), log: () => undefined })
 
-export type PackageManager = 'pnpm' | 'yarn' | 'bun' | 'npm'
-
-/** The package manager one directory's lock files name, or null when it has none. */
-function packageManagerIn(dir: string): PackageManager | null {
-  const has = (name: string) => existsSync(join(dir, name))
-  if (has('pnpm-lock.yaml') || has('pnpm-workspace.yaml')) return 'pnpm'
-  if (has('yarn.lock')) return 'yarn'
-  if (has('bun.lock') || has('bun.lockb')) return 'bun'
-  return null
-}
-
-/** The package manager a project uses: the first of `dirs` (the app's, then the repository's) with a lock file decides; npm when none has one. */
-export function packageManagerOf(dirs: readonly string[]): PackageManager {
-  for (const dir of dirs) {
-    const manager = packageManagerIn(dir)
-    if (manager !== null) return manager
-  }
-  return 'npm'
-}
+// The package manager the lock files name lives beside the gate's resolution in common (the implementor reads it too).
+export { packageManagerOf, type PackageManager } from '@aspiralabs/ai/common/lib/project-gate'
 
 /** The URL of an open PR whose head is `branch`, or empty stdout when there is none. */
 export const ghPrList = (options: SystemOptions, branch: string) => run('gh', GH_ARGS.prList(branch), options)

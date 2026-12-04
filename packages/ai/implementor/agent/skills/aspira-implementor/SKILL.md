@@ -183,9 +183,9 @@ Start `<work dir>/implementation.md` (the progress log, format in section 7) and
 
 ### Discipline for every task, yours or a worker's
 
-1. **Tests first.** For a tests task, write exactly the test cases in the plan (`setup`, `action`, `assertions`) in the planned file. The plan describes what the tests need but does not list their support files: create the test-only fixtures, sample data and helpers the cases need yourself, beside the test files and following the repository's test conventions. Run the task's test command. The new tests must fail, and they must fail for the reason the plan predicts (missing behavior, not a typo or an import error). Record the failing output.
+1. **Tests first.** For a tests task, write exactly the test cases in the plan (`setup`, `action`, `assertions`) in the planned file. The plan describes what the tests need but does not list their support files: create the test-only fixtures, sample data and helpers the cases need yourself, beside the test files and following the repository's test conventions. Run the task's test command (its targeted form, step 3). The new tests must fail, and they must fail for the reason the plan predicts (missing behavior, not a typo or an import error). Record the failing output.
 2. **Implement** the implementation task's `changes`: the named files and symbols, following `instructions`. Read the cited `evidence` lines and the neighbouring code first, and match their style.
-3. **Green.** Run the task's `commands` until they pass. Then run the project's typecheck and lint for the files you touched.
+3. **Green.** Run the task's targeted commands until they pass: the ones that name its test files, paths or test names, a typecheck or lint scoped to a package or to files, and any command that is not a check. A **suite-wide** command (the whole unit suite, an integration or e2e suite, a full build, a repo-wide check, lint or typecheck) is not run per task or per wave: it runs once, at the final verification (section 6). When a task's only test command is suite-wide, run the same runner on the task's own test files instead (in `--local` the driver derives that command); when no such form exists, the task runs the suite command itself, because its tests must still go red and then green. Then run the project's typecheck and lint for the files you touched.
 4. **Done when** the task's `outcome` is true, not when the code compiles.
 
 Never get to green by adding `eslint-disable`, `@ts-ignore`/`@ts-expect-error`, `any`, `.skip`/`.only`, or by weakening or deleting a planned assertion, and never edit linter or test config to make a failure go away. If a test in the plan is wrong, that is a blocker to report.
@@ -212,7 +212,9 @@ WRITE SCOPE (the only files you may create or modify):
 plus, for a tests task, new test-only support files (fixtures, sample data, helpers) beside those test files.
 If finishing needs any other file (a barrel export, a manifest, a shared type, a config), STOP and report it as a blocker. Do not edit it.
 
-Process: write the planned tests first, run the task's test command, and confirm they fail for the planned reason. Then implement and run the task commands until they pass. Run typecheck/lint scoped to your files.
+Verification budget: <the targeted commands for these tasks, to run; and the suite-wide commands the orchestrator runs once at the end, not to run>
+
+Process: write the planned tests first, run the task's test command (its targeted form from the budget), and confirm they fail for the planned reason. Then implement and run the task's targeted commands until they pass. Run typecheck/lint scoped to your files. Do not run a suite-wide command the budget defers.
 
 Never: run git commands that change state (add, commit, stash, checkout, reset, restore), install or remove packages, run formatters or fixers across the whole repo, touch files outside your scope, add lint/type suppressions or skip tests, or change a planned assertion.
 
@@ -229,10 +231,14 @@ In the cloud, pass a matching `outputSchema` so the report comes back structured
 
 3. When the wave's workers have all reported, verify the wave yourself. Do not trust the reports:
    - `git status --porcelain`: every changed path must be in some lane's write scope. A stray edit is either reverted (if it is clearly accidental) or it becomes a blocker. Never commit it silently.
-   - Re-run every task command from the wave, then the typecheck for affected packages.
+   - Re-run the wave's targeted commands, each once however many tasks name it, then the typecheck and lint scoped to the packages the wave touched. Do not run the suite-wide commands here: they run once in section 6. In `--local` the stage input lists exactly what to re-run and what is deferred.
    - Do the hot-file follow-ups the lanes reported (exports, manifest entries), then install once if the plan adds dependencies.
 4. Commit the wave: `git add` only the wave's paths, then commit with a message naming the task IDs and ending with the trace line from section 1 (`Spec: <path>` or `Ticket: <key>`). Keep any attribution lines the environment requires.
 5. Update the progress log.
+
+The bookkeeping of a wave (the paths to add, the commit message, the wave record, the log rows) is a small mechanical step; in `--local` the stage input pre-fills it with the task IDs, the write scope and the message, and you fill in the commit SHA and the results.
+
+**Single-lane waves in a row.** Consecutive waves that have no worker lane (a chain such as schema, then service, then endpoints, then UI) run back to back: build, verify, commit and log each wave in order, one commit per wave, without re-reading this procedure or the plan between them. In `--local` one stage covers the whole chain: it lists each wave's tasks, verification and output file. Stop the chain at a wave that ends blocked or partial, since later waves depend on it.
 
 ### When something fails
 
@@ -242,7 +248,7 @@ In the cloud, pass a matching `outputSchema` so the report comes back structured
 
 ## 6. Final verification
 
-1. Run the plan's final `verification` task commands (full test suite, typecheck, lint, build as listed) and any repository-wide checks the project's AGENTS.md requires.
+1. **Run each suite-wide check once.** The checks are the final `verification` task's commands (full test suite, typecheck, lint, build as listed), every suite-wide command a task deferred (section 5), and any repository-wide check the project's AGENTS.md requires, each once: the same command in the same directory is one check. Run each in the foreground with a timeout (never a background job polled with sleep loops) and save its output: `<command> > <run dir>/verify/<slug>.log 2>&1; echo "exit=$?"`. Read the result from the log (`tail`, `grep`), never by running the suite again; re-run a suite only after you changed code, and then only that suite. A check `aspira.json` marks `ciOnly` is not run locally. In a build-feature step, a check identical to one the project gate runs next is not run here either: the gate runs it and stops the build if it fails. Output that shows only missing local infrastructure (a refused localhost connection, no Docker daemon) is not run for lack of infrastructure; do not investigate it. A failure of a check `aspira.json` marks `baselineDiff`, on tests the branch base fails too, is pre-existing: list the failing tests and do not investigate or fix them. Record every check under `## Verification record` in the log: `exit <code>` with its log file, `deferred to project gate`, `not run: CI-only`, `not run: infrastructure`, or `pre-existing` with the tests. In `--local` the stage input lists the checks, their log files and what to do with each.
 2. Build the feature table: for every `F` ID in the spec, the implementation tasks and the tests that cover it, and whether those tests pass. A feature with a failing or missing test is not done.
 3. For UI work, check the result against the a11y standard below. If the app can be run and a browser tool is available, look at it.
 4. **Dependencies added.** Diff every package manifest (`package.json` at the root and in every app and service, plus the lockfiles) between the branch base and HEAD, and write `## Dependencies added` in the log: name, version, app, dev or runtime, **native** (a React Native or Expo module with native code: the installed package has an `ios/` or `android/` directory, an `expo-module.config.json` or a `react-native.config.js`) and **approval** (Adopt or Trial on the Approved Technologies page in the loaded knowledge, else not listed). A native addition says in one sentence that the mobile app needs a store build; one that is not listed says a human must approve it (Agent Instructions, Approved Technologies); a build with no additions writes "None". Every dependency the build added is listed, with its native and approval flags, before the build can say done. In `--local` the driver's diff is in the stage input: copy it, do not recompute it from memory.
@@ -277,6 +283,7 @@ Parallelization: <the table from section 4>
 ## Bugs found and fixed (what failed, the file or symbol, the fix)
 ## Dependencies added
 ## Mid-build notes (each notes file: rewritten at <sha> | deleted)
+## Verification record (each suite-wide check: exit <code> and its log | deferred to project gate | not run: CI-only | not run: infrastructure | pre-existing)
 ## Proposed Slop Repo entries
 ```
 

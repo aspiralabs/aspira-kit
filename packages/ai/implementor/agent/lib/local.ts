@@ -4,8 +4,10 @@
 // loaded its knowledge itself (load-knowledge's shared walk; blocked without a NOTION_TOKEN): the plan (spec input), the parallelization, each wave's
 // worker lanes and the orchestrator's commit of that wave, and the final verification. Every
 // prompt is assembled when the step runs from the agent's own files: its procedure (the skill eve
-// loads, agent/skills/aspira-implementor/SKILL.md) and its instructions (agent/instructions.md).
-// Nothing in this file restates their rules.
+// loads, agent/skills/aspira-implementor/SKILL.md) and its instructions (agent/instructions.md), cut to
+// the sections the stage works under (procedure-packet.ts). Nothing in this file restates their rules.
+// The verification budget (verify-budget.ts) decides which plan commands a wave re-runs and which run
+// once at the final verification (SCOOP-66 speed).
 
 import { excerptGuidelines } from '@aspiralabs/ai/common/lib/packet'
 import { autoLoadedInstructions, sessionCwd } from '@aspiralabs/ai/common/lib/session-prompt'
@@ -58,6 +60,10 @@ import {
   type SchemaName,
 } from './local-plan.ts'
 import { checkNotes, notesFilesIn, notesHeaderSha, repoSearcher, staleIdentifiers, type Finding } from './notes.ts'
+import { localInstructions, procedurePacket } from './procedure-packet.ts'
+import { ACTION_WORDS, commandKey, finalChecks, taskBudget, waveBudget, type ClassifiedCommand, type FinalCheck, type GateCheck, type TaskBudget, type WaveCommand } from './verify-budget.ts'
+import { configuredGateSchema, findGate, packageManagerOf, scriptsIn } from '@aspiralabs/ai/common/lib/project-gate'
+import { readEffectiveAspira } from '@aspiralabs/ai/common/lib/aspira-config'
 
 const run = promisify(execFile)
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -84,6 +90,11 @@ export type LocalInput = {
   work?: string
   /** Export what exists now, with the missing stages listed. */
   finish?: boolean
+  /**
+   * The run is a step of an /aspira-build-feature run (`--parent-run`), whose project gate runs next: a final
+   * check identical to a gate check is deferred to the gate instead of run twice (SCOOP-66 speed).
+   */
+  parentRun?: boolean
 }
 
 /** Seams for tests: the agent package to read files from, the env its knowledge config and token come from, and the knowledge walk's own fetch/API base (never set outside tests). */
@@ -97,7 +108,18 @@ export type Stage = 'plan' | 'parallelize' | 'wave' | 'wave-commit' | 'verificat
 export type LocalTask = { id: string; agent: 'orchestrator' | 'worker'; prompt: string; output: string; schema: SchemaName; effort?: Effort; model: SessionModel; error?: string; retry?: boolean }
 
 /** A model stage for the session to run. */
-export type LocalPending = { pending: true; status: 'pending'; stage: Stage; wave?: number; workDir: string; runDir: string; parallel: boolean; tasks: LocalTask[] }
+export type LocalPending = {
+  pending: true
+  status: 'pending'
+  stage: Stage
+  wave?: number
+  /** A wave-commit stage that covers a chain of waves with no worker lane (SCOOP-66 speed): every wave it covers, each with its own output file. */
+  waves?: number[]
+  workDir: string
+  runDir: string
+  parallel: boolean
+  tasks: LocalTask[]
+}
 
 /** The run is over: exported (`ready`/`incomplete`), refused or blocked at the gate, or blocked before it started because the knowledge could not be loaded. */
 export type LocalDone = {
@@ -334,7 +356,7 @@ async function loadKnowledge(source: Source, runDir: string, state: State, input
   return { source: 'notion', fingerprint: await knowledgeFingerprint(dir), fetchedAt, pages: [...found.recorded, requiredPage], config }
 }
 
-type AgentFiles = { procedure: string; instructions: string }
+export type AgentFiles = { procedure: string; instructions: string }
 
 async function agentFiles(deps: LocalDeps): Promise<AgentFiles> {
   const packageDir = deps.packageDir ?? PACKAGE_DIR
@@ -356,11 +378,13 @@ const ruleIdsOf = (rules: readonly string[]): string[] => [...new Set(rules.flat
  * this same session already had REQUIRED.md in full. Without ids, or when none of them is in REQUIRED.md,
  * REQUIRED.md in full as before.
  */
-async function knowledgeSection(dir: string, ruleIds?: readonly string[]): Promise<string> {
+async function knowledgeSection(dir: string, ruleIds?: readonly string[], options: { loaded?: boolean } = {}): Promise<string> {
   const files = await knowledgeFiles(dir)
   const required = await readFile(join(dir, REQUIRED_NAME), 'utf8')
   const excerpt = ruleIds?.length ? excerptGuidelines(required, ruleIds) : ''
   const list = ['', ...files.map((file) => `- ${file.path}: ${file.title}`), '']
+  // SCOOP-66 speed: a stage after parallelize whose lanes carry no rule ids names the folder, not REQUIRED.md in full a third time.
+  if (!excerpt && options.loaded === true) return [`The Notion rules for this run are in ${dir} (the agent's /workspace/knowledge). This session read ${REQUIRED_NAME} in full at the plan and parallelize stages, and this stage's lanes name no rule ids; open ${join(dir, REQUIRED_NAME)} or a topic file below for any rule the work needs.`, ...list].join('\n')
   if (excerpt) return [
     `The Notion rules for this run are in ${dir} (the agent's /workspace/knowledge). This session read ${REQUIRED_NAME} in full at the plan and parallelize stages; below is the text of the rules this wave's lanes carry. Open ${join(dir, REQUIRED_NAME)} again for any other rule.`,
     ...list,
@@ -380,15 +404,20 @@ async function knowledgeSection(dir: string, ruleIds?: readonly string[]): Promi
 /** The client's extend files for a stage, each under a heading naming it; nothing when the stage lists none (KIT-68 F12). */
 const extendLines = (from: string, stage: string): string[] => extendFilesFor(from, stage).flatMap((file) => [`## Client instructions: ${file}`, '', readFileSync(file, 'utf8').trim(), ''])
 
-type OrchestratorStage = { id: string; stage: Stage; sections: (number | string)[]; does: string; input?: string; wave?: number }
+export type OrchestratorStage = { id: string; stage: Stage; sections: (number | string)[]; does: string; input?: string; wave?: number; waves?: number[] }
 
-function orchestratorPrompt(args: { task: OrchestratorStage; output: string; schema: SchemaName; files: AgentFiles; facts: unknown; knowledge: string; repo: string; knowledgeDir: string }): string {
+/**
+ * An orchestrator stage's prompt. The Procedure section is the packet (procedure-packet.ts): the intro, the
+ * always-on sections and the stage's own, verbatim, never the whole 32 KB file again; the Agent instructions
+ * are the local part of instructions.md (the cloud steps are the driver's work here).
+ */
+export function orchestratorPrompt(args: { task: OrchestratorStage; output: string; schema: SchemaName; files: AgentFiles; facts: unknown; knowledge: string; repo: string; knowledgeDir: string }): string {
   const { task, files } = args
   const headings = task.sections.map((section) => `"${procedureHeading(files.procedure, section)}"`).join(', ')
   return [
     `# Aspira implementor: ${task.id} (--local)`,
     '',
-    'You are the implementor, running as this Claude Code session instead of the `implementor` eve agent. The Procedure and Agent instructions sections below are the agent\'s own files, read when this step ran. They are the authority. This header only maps the run onto this machine.',
+    'You are the implementor, running as this Claude Code session instead of the `implementor` eve agent. The Procedure and Agent instructions sections below are cut, verbatim, from the agent\'s own files, read when this step ran: the sections this stage works under and the rules every stage keeps. They are the authority. This header only maps the run onto this machine.',
     '',
     `- You are in the Procedure's "Claude Code session" column. The repository is ${args.repo} (the agent's /workspace/repo). The Notion rules are already loaded into ${args.knowledgeDir}; do not call load-knowledge, checkout-repo or publish-branch, and push nothing.`,
     `- ${RESEARCH_RULE} ${sessionResearchTools(args.repo)}`,
@@ -404,13 +433,13 @@ function orchestratorPrompt(args: { task: OrchestratorStage; output: string; sch
     '',
     args.knowledge,
     '',
-    `## Procedure (${PROCEDURE_FILE})`,
+    `## Procedure (${PROCEDURE_FILE}, the sections of this stage)`,
     '',
-    files.procedure,
+    procedurePacket(files.procedure, task.sections, PROCEDURE_FILE).text,
     '',
-    `## Agent instructions (${INSTRUCTIONS_FILE})`,
+    `## Agent instructions (${INSTRUCTIONS_FILE}, the local part)`,
     '',
-    files.instructions,
+    localInstructions(files.instructions, RESEARCH_RULE),
     '',
     '## Output schema',
     '',
@@ -461,6 +490,164 @@ function readInFull(repo: string, scope: string[], knowledge: { path: string }[]
   const project = [...dirs].flatMap((dir) => ['AGENTS.md', 'CLAUDE.md'].map((name) => (dir ? `${dir}/${name}` : name))).filter((path) => !loaded.has(path)).map((path) => join(repo, path)).filter((file) => existsSync(file))
   const constraints = join(repo, 'node_modules/@aspiralabs/config/agent/constraints.md')
   return [...project, ...(existsSync(constraints) ? [constraints] : []), ...knowledge.map((file) => file.path).filter((file) => basename(file) !== 'INDEX.md')]
+}
+
+/** A package.json script's body in `dir` of the repository, or null. */
+function scriptBodyIn(repo: string): (dir: string, script: string) => string | null {
+  return (dir, script) => {
+    const file = join(repo, dir, 'package.json')
+    return existsSync(file) ? (scriptsIn(readFileSync(file, 'utf8'))?.[script] ?? null) : null
+  }
+}
+
+/**
+ * The project gate build-feature runs after this build (common/project-gate, the same resolution): each check
+ * with its directory and its aspira.json flags. Empty when there is none or aspira.json cannot be read.
+ */
+export async function projectGateChecks(repo: string): Promise<GateCheck[]> {
+  try {
+    const config = readEffectiveAspira(repo).config
+    const gates = z.array(configuredGateSchema).safeParse(config.gates ?? [])
+    const gate = await findGate(repo, typeof config.app === 'string' && config.app.trim() !== '' ? config.app : '.', gates.success ? gates.data : undefined)
+    if (gate === null) return []
+    return gate.commands.map((command, index) => ({ command, dir: relative(repo, gate.cwds[index] ?? gate.cwd) || '.', ciOnly: gate.ciOnly?.includes(command) === true, baselineDiff: gate.baselineDiff?.includes(command) === true }))
+  } catch {
+    return []
+  }
+}
+
+const baselineFile = z.object({ baseSha: z.string(), results: z.record(z.string(), z.object({ exitCode: z.number(), failures: z.array(z.string()).default([]) })) })
+
+/**
+ * The failures the branch base is known to have for each baselineDiff check this stage runs, from the baseline
+ * build-feature's gate cached for the merge-base (.work/.local/gate-baseline/<sha>.json); empty when none is cached.
+ */
+async function knownBaseFailures(repo: string, workDir: string, checks: readonly FinalCheck[]): Promise<Map<string, { sha: string; failures: string[] }>> {
+  const found = new Map<string, { sha: string; failures: string[] }>()
+  const wanted = checks.filter((check) => check.baselineDiff && check.action === 'run' && check.gateCommand !== undefined)
+  if (wanted.length === 0) return found
+  const base = (() => {
+    try {
+      const value = readEffectiveAspira(repo).config.baseBranch
+      return typeof value === 'string' && value.trim() !== '' ? value.trim() : 'main'
+    } catch {
+      return 'main'
+    }
+  })()
+  let sha = ''
+  for (const ref of [`origin/${base}`, base]) {
+    sha = await git(repo, 'merge-base', ref, 'HEAD').catch(() => '')
+    if (sha !== '') break
+  }
+  if (sha === '') return found
+  for (const dir of [dirname(workDir), dirname(dirname(workDir))]) {
+    const text = await readFile(join(dir, '.local', 'gate-baseline', `${sha}.json`), 'utf8').catch(() => null)
+    if (text === null) continue
+    let parsed: ReturnType<typeof baselineFile.safeParse>
+    try {
+      parsed = baselineFile.safeParse(JSON.parse(text))
+    } catch {
+      continue
+    }
+    if (!parsed.success || parsed.data.baseSha !== sha) continue
+    for (const check of wanted) {
+      const entry = parsed.data.results[`${check.dir}\u0000${check.gateCommand}`]
+      if (entry !== undefined && entry.exitCode !== 0 && entry.failures.length > 0) found.set(check.command, { sha, failures: entry.failures })
+    }
+  }
+  return found
+}
+
+const code = (text: string) => `\`${text}\``
+const shellPath = (path: string): string => (/^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`)
+
+/** The worker brief's verification budget: what the lane runs, and the suite-wide commands it leaves to the orchestrator. */
+export function workerBudgetLines(budgets: readonly TaskBudget[]): string[] {
+  const merged = new Map<string, WaveCommand>()
+  for (const budget of budgets) {
+    for (const entry of budget.wave) {
+      const known = merged.get(commandKey(entry.command))
+      if (known === undefined) merged.set(commandKey(entry.command), { ...entry, tasks: [budget.id] })
+      else if (!known.tasks.includes(budget.id)) known.tasks.push(budget.id)
+    }
+  }
+  const run = [...merged.values()].map((entry) => `  - ${code(entry.command)} (${entry.tasks.join(', ')})${entry.derivedFrom === undefined ? '' : `: ${code(entry.derivedFrom)} restricted to these tasks' test files`}${entry.kept === true ? `: ${entry.reason}` : ''}`)
+  const deferred = [...new Map(budgets.flatMap((budget) => budget.deferred.map((entry): [string, ClassifiedCommand & { task: string }] => [entry.key, { ...entry, task: budget.id }]))).values()]
+  return [
+    '- Verification budget (the driver\'s, from the task commands):',
+    ...(run.length === 0 ? ['  - Run: no targeted command; the typecheck and lint scoped to your files.'] : ['  - Run these for red and green:', ...run.map((line) => `  ${line}`)]),
+    ...(deferred.length === 0 ? [] : ['  - Do not run these suite-wide commands; the orchestrator runs each once at the final verification:', ...deferred.map((entry) => `    - ${code(entry.command)} (${entry.reason})`)]),
+  ]
+}
+
+/** The nearest directory at or above `path` (repository-relative) that holds a package.json; '.' for the root. */
+function packageDirOf(repo: string, path: string): string {
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    const rel = dir === '' ? '.' : dir
+    if (existsSync(join(repo, rel, 'package.json'))) return rel
+    if (rel === '.' || rel === '/') return '.'
+  }
+}
+
+/** The typecheck and lint scoped to the packages a wave writes: each sub-package's own scripts; never the repo-wide ones. */
+export function scopedChecks(repo: string, paths: readonly string[]): string {
+  if (paths.length === 0) return '- No write scope, so no scoped typecheck or lint.'
+  const packages = [...new Set(paths.map((path) => packageDirOf(repo, path)))].sort()
+  const commands: string[] = []
+  for (const dir of packages.filter((pkg) => pkg !== '.')) {
+    const scripts = scriptsIn(readFileSync(join(repo, dir, 'package.json'), 'utf8')) ?? {}
+    const manager = packageManagerOf([join(repo, dir), repo])
+    const runs = (name: string) => (manager === 'npm' ? `npm run ${name}` : `${manager} ${name}`)
+    for (const name of [['typecheck', 'type-check', 'check-types', 'types', 'tsc'].find((candidate) => scripts[candidate] !== undefined), scripts.lint === undefined ? undefined : 'lint']) {
+      if (name !== undefined) commands.push(code(`cd ${shellPath(dir)} && ${runs(name)}`))
+    }
+  }
+  const root = packages.includes('.') ? ' For files at the repository root, the typecheck and lint of those files only; the repo-wide ones run once at the final verification.' : ''
+  return `- Then the typecheck and lint scoped to the packages this wave writes (${packages.join(', ')})${commands.length > 0 ? `: ${commands.join(', ')}.` : ': the typecheck and lint of the files it touched.'}${root}`
+}
+
+/** The final checks for the verification stage input: each once, with what to do and where its output goes. */
+export function finalChecksInput(checks: readonly FinalCheck[], known: ReadonlyMap<string, { sha: string; failures: string[] }>, parentRun: boolean): string {
+  if (checks.length === 0) return '### Final checks\n\nNo task names a suite-wide command and the plan has no verification task command: run the repository-wide checks AGENTS.md requires, once each, as section 6 says.'
+  const line = (check: FinalCheck): string => {
+    const where = `${code(check.command)} (${check.tasks.join(', ')})`
+    if (check.action === 'ci-only') return `- ${where}: aspira.json marks it ciOnly. Do not run it; record it as \`${ACTION_WORDS['ci-only']}\`.`
+    if (check.action === 'project-gate') return `- ${where}: the build-feature project gate runs this exact check next (${code(check.gateCommand ?? check.command)}) and stops the build if it fails. Do not run it; record it as \`${ACTION_WORDS['project-gate']}\`.`
+    const base = known.get(check.command)
+    const baseline = !check.baselineDiff
+      ? ''
+      : base === undefined
+        ? ' aspira.json marks it baselineDiff: a failure on tests the branch base fails too is pre-existing; record those tests as pre-existing and do not investigate or fix them (the project gate compares them with the base).'
+        : ` aspira.json marks it baselineDiff, and the base (${base.sha.slice(0, 7)}) is known to fail: ${base.failures.slice(0, 20).map(code).join(', ')}${base.failures.length > 20 ? ` and ${base.failures.length - 20} more` : ''}. A failure among those is pre-existing: record it, do not investigate or fix it.`
+    return `- ${where}: run it once, in the foreground: ${code(`${check.command} > ${check.log} 2>&1; echo "exit=$?"`)}, then read ${check.log} (tail, grep) instead of running it again.${baseline}`
+  }
+  return [
+    '### Final checks (each once; the driver\'s verification budget)',
+    '',
+    `Every suite-wide command a task deferred and every verification task command, each once${parentRun ? '; this run is a build-feature step, so the project gate\'s own checks are left to the gate' : ''}. Run a long suite in the foreground with the Bash tool's timeout, never as a background job polled with sleep. Re-run a check only after you changed code. Output that shows only missing local infrastructure (a refused localhost connection, no Docker daemon) is \`not run: infrastructure\`; do not investigate it.`,
+    '',
+    ...checks.map(line),
+    '',
+    `Record each check under \`## Verification record\` in the progress log, naming its command: \`exit <code>\` and its log file, \`${ACTION_WORDS['project-gate']}\`, \`${ACTION_WORDS['ci-only']}\`, \`not run: infrastructure\` or \`pre-existing\` with the tests. The driver checks the section names every check.`,
+  ].join('\n')
+}
+
+const squash = (text: string) => text.replace(/\s+/g, ' ')
+
+/** What the progress log's `## Verification record` leaves out: a check it does not name, or an action it does not say. */
+export function verificationRecordProblems(log: string, checks: readonly FinalCheck[], logFile: string): string[] {
+  if (checks.length === 0) return []
+  const body = sectionBody(log, '## Verification record')
+  if (body === null || body === '') return [`${logFile} has no \`## Verification record\` section; it records each final check: ${checks.map((c) => code(c.command)).join(', ')}.`]
+  const text = squash(body)
+  const problems: string[] = []
+  for (const check of checks) {
+    if (!text.includes(squash(check.command))) problems.push(`${logFile}: \`## Verification record\` does not name ${code(check.command)}.`)
+  }
+  for (const action of ['project-gate', 'ci-only'] as const) {
+    if (checks.some((c) => c.action === action) && !text.includes(ACTION_WORDS[action])) problems.push(`${logFile}: \`## Verification record\` does not say \`${ACTION_WORDS[action]}\` for ${checks.filter((c) => c.action === action).map((c) => code(c.command)).join(', ')}.`)
+  }
+  return problems
 }
 
 /** The ready export of a previous run of this same source, when trace/implementation-local.json holds one. */
@@ -667,10 +854,11 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
 
   async function orchestrator(task: OrchestratorStage, schema: SchemaName, output: string, outcome: { error?: string; retry?: boolean }, extraFacts: Record<string, unknown> = {}, ruleIds?: readonly string[]): Promise<LocalPending> {
     const prompt = promptFile(task.id)
-    const knowledge = ruleIds?.length ? await knowledgeSection(knowledgeDir, ruleIds) : knowledgeText
+    // After parallelize (wave-commit, verification: `ruleIds` given), the lanes' rules' text, or the folder named; REQUIRED.md in full only at plan and parallelize.
+    const knowledge = ruleIds === undefined ? knowledgeText : await knowledgeSection(knowledgeDir, ruleIds, { loaded: true })
     await writeFile(prompt, orchestratorPrompt({ task, output, schema, files, facts: facts(extraFacts), knowledge, repo: source.repo, knowledgeDir }))
     await save()
-    return { pending: true, status: 'pending', stage: task.stage, ...(task.wave === undefined ? {} : { wave: task.wave }), workDir: source.workDir, runDir, parallel: false, tasks: [{ id: task.id, agent: 'orchestrator', prompt, output, schema, ...taskModel('implementor.orchestrator', 'opus' as SessionModel, source.repo), ...outcome }] }
+    return { pending: true, status: 'pending', stage: task.stage, ...(task.wave === undefined ? {} : { wave: task.wave }), ...(task.waves === undefined ? {} : { waves: task.waves }), workDir: source.workDir, runDir, parallel: false, tasks: [{ id: task.id, agent: 'orchestrator', prompt, output, schema, ...taskModel('implementor.orchestrator', 'opus' as SessionModel, source.repo), ...outcome }] }
   }
 
   // The plan: the reviewed one, or the one the session drafts from the spec.
@@ -720,6 +908,43 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
   const rawPlan = z.object({ tasks: z.array(z.looseObject({ id: z.string() })), tests: z.array(z.looseObject({ id: z.string() })).default([]) }).parse(JSON.parse(await readFile(source.planFile, 'utf8')))
   const rawTask = (id: string) => rawPlan.tasks.find((t) => t.id === id)
   const rawTest = (id: string) => rawPlan.tests.find((t) => t.id === id)
+  // The verification budget (SCOOP-66 speed): per task, what its wave runs and what the final verification runs once.
+  const budgets = new Map(plan.tasks.map((t) => [t.id, taskBudget(t, plan.tests, scriptBodyIn(source.repo))]))
+  const kinds = new Map(plan.tasks.map((t) => [t.id, t.kind]))
+  const waves = par.value.waves
+  const budgetOf = (id: string): TaskBudget => budgets.get(id) ?? { id, wave: [], deferred: [] }
+  const testsOf = (ids: readonly string[]) => [...new Set(ids.flatMap((t) => tasksById.get(t)?.testIds ?? []))]
+
+  /** One wave of a wave-commit stage: the tasks the session builds itself, verbatim; what to re-run and what is deferred; the bookkeeping, pre-filled. */
+  const waveInput = (w: number): string[] => {
+    const wave = waves[w]!
+    const n = w + 1
+    const tasks = wave.lanes.flatMap((l: Lane) => l.tasks)
+    const own = wave.lanes.filter((l: Lane) => !l.worker).flatMap((l: Lane) => l.tasks)
+    const budget = waveBudget(tasks.map(budgetOf), kinds)
+    const scope = [...new Set(wave.lanes.flatMap((l: Lane) => l.writeScope))]
+    const skeleton = { status: 'committed', commit: '<sha>', tasks: tasks.map((t) => ({ id: t, status: 'done' })), notes: '' }
+    return [
+      `### Wave ${n}: ${wave.lanes.map((l: Lane) => `lane ${l.id} ${l.worker ? 'worker' : 'yours'} (${l.tasks.join(', ')})`).join('; ')}`,
+      '',
+      ...(own.length === 0 ? [] : ['Build these tasks yourself, from their plan.json objects below (no need to read plan.json again):', '', fence(JSON.stringify(own.map(rawTask), null, 2), 'json'), '', 'Their test cases:', '', fence(JSON.stringify(testsOf(own).map(rawTest), null, 2), 'json'), '']),
+      'Verify the wave (each command once, however many tasks name it; never a suite-wide one):',
+      ...(budget.commands.length === 0 ? ['- No targeted command: the wave\'s tasks name none.'] : budget.commands.map((c) => `- ${code(c.command)} (${c.tasks.join(', ')})${c.derivedFrom === undefined ? '' : `: the driver's targeted form of ${code(c.derivedFrom)}`}${c.kept === true ? `: kept in the wave, ${c.reason}` : ''}`)),
+      scopedChecks(source.repo, scope),
+      ...(budget.deferred.length === 0 ? [] : [`- Deferred to the final verification, run once there (suite-wide; do not run them in this wave): ${budget.deferred.map((d) => `${code(d.command)} (${d.tasks.join(', ')}; ${d.reason})`).join(', ')}.`]),
+      ...(budget.verificationTasks.length === 0 ? [] : [`- ${budget.verificationTasks.join(', ')}: the plan's verification task. Its commands run once at the final verification stage, not in this wave; record it done here.`]),
+      '',
+      `Bookkeeping for wave ${n} (mechanical; fill in the blanks):`,
+      scope.length === 0 ? '- Nothing in the write scope: a wave with nothing to commit records HEAD as its commit.' : `- Stage: ${code(`git add -- ${scope.map(shellPath).join(' ')}`)}, plus any test-only support files the lanes created beside their test files.`,
+      `- Commit message: one line saying what the wave did, ending ${code(`(${tasks.join(', ')})`)}, a blank line, then ${code(source.trailer ?? "Spec: <the plan header's Source spec, repo-relative>")}; keep any attribution lines the environment requires.`,
+      `- Output ${outputFile(`wave-${n}`)} (set a task blocked or skipped, and the wave partial or blocked, when that is what happened):`,
+      '',
+      fence(JSON.stringify(skeleton), 'json'),
+      '',
+      `- ${join(source.workDir, 'implementation.md')}: one row per task under \`## Tasks\` (lane and wave, status, commit, red → green evidence).`,
+      '',
+    ]
+  }
 
   for (const [index, wave] of par.value.waves.entries()) {
     const number = index + 1
@@ -756,6 +981,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
         `- UI: ${lane.ui === '' ? 'none' : lane.ui}`,
         '- WRITE SCOPE (the only files you may create or modify):',
         ...lane.writeScope.map((path) => `  - ${path}`),
+        ...workerBudgetLines(lane.tasks.map(budgetOf)),
       ].join('\n')
       const prompt = promptFile(id)
       await writeFile(prompt, workerPrompt({ id, output, files, values, repo: source.repo }))
@@ -780,14 +1006,22 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
     }, parser(SCHEMAS.WAVE_RESULT))
     if ('missing' in result) return exportRun('incomplete')
     if (!('value' in result)) {
+      // SCOOP-66 speed: this wave and the waves right after it that have no worker lane (a chain such as schema,
+      // service, endpoints, UI) are one stage, each still verified, committed and recorded on its own.
+      const chain = [index]
+      for (let next = index + 1; next < waves.length && waves[next]!.lanes.every((l: Lane) => !l.worker); next += 1) chain.push(next)
       const own = wave.lanes.filter((l: Lane) => !l.worker)
+      const later = chain.slice(1).map((w) => w + 1)
       const does = [
         reports.length === 0 ? 'No worker ran in this wave.' : `The workers' reports are in ${reports.join(', ')}.`,
         own.length === 0 ? '' : `Lanes ${own.map((l: Lane) => `${l.id} (${l.tasks.join(', ')})`).join(', ')} have no worker: build them yourself now.`,
-        'Then verify, commit and log the wave as the Procedure says, and record it in the output.',
+        'Then verify, commit and log the wave as the Procedure says and the stage input lists, and record it in the output.',
+        later.length === 0 ? '' : `Then run wave${later.length === 1 ? '' : 's'} ${later.join(', ')} the same way, in order, without running \`local\` in between: one commit and one output file each, as the stage input lists them. Stop the chain at a wave that ends blocked or partial, and run \`local\`.`,
       ].filter((line) => line !== '').join(' ')
+      const input = chain.flatMap(waveInput).join('\n').trimEnd()
       // NOM-79 speed: a wave-commit stage gets the text of its lanes' rules, not REQUIRED.md in full again.
-      return orchestrator({ id, stage: 'wave-commit', sections: [5], does, wave: number }, 'WAVE_RESULT', output, result, { wave: number, lanes: wave.lanes }, ruleIdsOf(wave.lanes.flatMap((l: Lane) => l.rules)))
+      const rules = ruleIdsOf(chain.flatMap((w) => waves[w]!.lanes.flatMap((l: Lane) => l.rules)))
+      return orchestrator({ id, stage: 'wave-commit', sections: [5, 7], does, wave: number, ...(later.length === 0 ? {} : { waves: [number, ...later] }), input }, 'WAVE_RESULT', output, result, { wave: number, ...(later.length === 0 ? {} : { chain: [number, ...later] }), lanes: wave.lanes }, rules)
     }
   }
 
@@ -803,6 +1037,9 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
   for (const file of notesFiles) notes.push({ file, findings: [...(await checkNotes(await readFile(file, 'utf8'), searcher))].filter(([, f]) => f.status !== 'found') })
   const slopAreas = state.knowledge.pages.filter((p) => p.role === 'topic').map((p) => p.title)
   const logFile = join(source.workDir, 'implementation.md')
+  // The final checks (SCOOP-66 speed): every deferred command once; ciOnly ones not run; in a build-feature step, the gate's own checks left to the gate.
+  const verifyDir = join(runDir, 'verify')
+  const checks = finalChecks(plan.tasks.flatMap((t) => budgetOf(t.id).deferred.map((classified) => ({ classified, task: t.id }))), { gate: await projectGateChecks(source.repo), parentRun: input.parentRun === true, logDir: verifyDir })
   const notesPath = (file: string) => (file.startsWith('/') ? file : existsSync(resolve(source.workDir, file)) ? resolve(source.workDir, file) : resolve(source.repo, file))
   const verification = await resolveTask('verification', 'verification', verifyOutput, async (value: z.infer<typeof SCHEMAS.VERIFICATION>) => {
     const problems: string[] = []
@@ -815,6 +1052,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
         else if (body === '' && heading === '## Proposed Slop Repo entries') problems.push(`${logFile}: \`${heading}\` is empty; it lists entries or says None with the reason.`)
         else if (body === '' && heading === '## What it fixed') problems.push(`${logFile}: \`${heading}\` is empty; it is the plain-English summary the PR description and the release page carry (section 6, step 7).`)
       }
+      problems.push(...verificationRecordProblems(log, checks, logFile))
     }
     const listed = new Set(value.features.map((f) => f.id))
     const absent = features.filter((f) => !listed.has(f))
@@ -848,9 +1086,21 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
   }, parser(SCHEMAS.VERIFICATION))
   if ('missing' in verification) return exportRun('incomplete')
   if (!('value' in verification)) {
-    const does = `Write the progress log at ${logFile} with its ${LOG_SECTIONS.map((h) => `\`${h}\``).join(', ')} sections, and record the feature table, the dependencies added, each notes file as rewritten or deleted, and the proposed Slop Repo entries (or the justification) in the output.`
-    const input = verificationInput({ base, dependencies, notes, workDir: source.workDir, slopAreas })
-    return orchestrator({ id: 'verification', stage: 'verification', sections: [6, 7], does, input }, 'VERIFICATION', verifyOutput, verification, { features, branchBase: base, notesFiles, slopAreas })
+    const does = `${checks.length === 0 ? '' : 'Run the final checks once each, as the stage input lists them, and record them under `## Verification record`. '}Write the progress log at ${logFile} with its ${LOG_SECTIONS.map((h) => `\`${h}\``).join(', ')} sections, and record the feature table, the dependencies added, each notes file as rewritten or deleted, and the proposed Slop Repo entries (or the justification) in the output.`
+    await mkdir(verifyDir, { recursive: true })
+    const known = await knownBaseFailures(source.repo, source.workDir, checks)
+    const featureTable = features.map((f) => ({ id: f, tasks: plan.tasks.filter((t) => t.kind !== 'tests' && t.kind !== 'verification' && t.featureIds.includes(f)).map((t) => t.id), tests: plan.tests.filter((t) => t.featureIds.includes(f)).map((t) => t.id), passing: null }))
+    const stageInput = [
+      verificationInput({ base, dependencies, notes, workDir: source.workDir, slopAreas }),
+      '',
+      finalChecksInput(checks, known, input.parentRun === true),
+      '',
+      '### Feature table (from plan.json; set `passing` from the tests\' results)',
+      '',
+      fence(JSON.stringify(featureTable), 'json'),
+    ].join('\n')
+    const rules = ruleIdsOf(waves.flatMap((w) => w.lanes.flatMap((l: Lane) => l.rules)))
+    return orchestrator({ id: 'verification', stage: 'verification', sections: [6, 7], does, input: stageInput }, 'VERIFICATION', verifyOutput, verification, { features, branchBase: base, notesFiles, slopAreas, finalChecks: checks.map((c) => ({ command: c.command, action: c.action, ...(c.action === 'run' ? { log: c.log } : {}) })) }, rules)
   }
   // The app directories this build touched, from the plan's own repoCommit (the gate's base), so
   // the progress note can offer Step 7 (static analysis) per app without recomputing the diff.
