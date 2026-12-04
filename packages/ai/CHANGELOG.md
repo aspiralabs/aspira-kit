@@ -1,5 +1,61 @@
 # @aspiralabs/kit
 
+## 0.22.0
+
+### Minor Changes
+
+- 02e0157: Implementor speed fixes from SCOOP-66. That M build took 45 minutes and 684k tokens, with only 5 minutes in subagents. About 20 minutes went to re-running the Docker-backed integration suite inside waves, and the full unit suite ran five times at the end. Each orchestrator stage prompt was about 44 KB.
+
+  - **Verification budget.** Every plan task command is now classified as targeted or suite-wide (`implementor/agent/lib/verify-budget.ts`).
+    - Targeted: names test files, paths or test names, a scoped typecheck or lint, or a non-check command.
+    - Suite-wide: the whole unit suite, an integration or e2e suite, a full build, or a repo-wide check, lint or typecheck.
+    - A wave re-runs only targeted commands, each once, plus the typecheck and lint of the packages it touched.
+    - A suite-wide command is deferred to the final verification and runs once there, deduplicated across tasks. Where it is safe, the wave runs the same runner restricted to the task's own test files.
+    - A task whose tests have no other run keeps the suite command in its wave, so tests-first red and green is never skipped. Worker briefs list what to run and what not to run.
+  - **Run once, read the log.** The final verification lists each check with a log file. The procedure says:
+    - Run each suite in the foreground with a timeout, never a background sleep loop.
+    - Read results from the saved log, and re-run a suite only after changing code.
+    - Record every check under `## Verification record` in `implementation.md`. The driver refuses a log that does not name every check.
+  - **Dedupe with the build-feature project gate.** In a build-feature step (`--parent-run`), a final check identical to a project gate check (same normalized command, same directory) is recorded as `deferred to project gate`. The gate still runs it and stops the build if it fails.
+    - A check aspira.json marks `ciOnly` is never run locally.
+    - A `baselineDiff` check's failures that the base shares are surfaced as pre-existing, using the gate's cached baseline when there is one, and are not investigated.
+    - Standalone runs run everything else.
+    - The gate resolution moved to `common/src/lib/project-gate.ts` so the implementor and build-feature read the same gate. `build-feature/src/gate.ts` re-exports it.
+  - **Compact orchestrator prompts.** Each stage carries, verbatim:
+    - the procedure's intro and the sections the stage works under;
+    - the always-on sections: Run to completion, the task discipline, Building it right and Never;
+    - the local part of `instructions.md`, with the cloud steps and the duplicated research section dropped.
+      Sections left out are named, with the file. After parallelize, a stage gets its lanes' rule text, not REQUIRED.md in full again.
+  - **Single-lane chains are one stage.** A worker wave and the waves right after it that have no worker lane are one `wave-commit` stage (`waves` in the stage). The stage input:
+    - pastes the tasks the orchestrator builds, so it does not re-read plan.json;
+    - pre-fills each wave's `git add` paths, commit message and output record.
+      The verification stage pre-fills the feature table from the plan.
+  - **`implementor/scripts/implementor-dryrun.ts`** prints the before/after cost of a SCOOP-66-shaped build and an S build with no model call: prompt bytes per stage, round trips and suite-wide runs. "Before" is the previous commit's own code, run from git.
+
+- 0bd7a27: Speed and hang fixes from SCOOP-66 (a 91-minute M build whose PR review cost $30.34, more than the build itself):
+
+  - **pr-reviewer seats scale with the size tier.** The tier is `--size` when given, else the one the ticket's spec writer or planner recorded, else computed from the diff with the kit's deterministic tier rules. XS runs 2 seats, S 2, M 4 (not 6), L all 6, and `--full-review` all 6. Nova always sits. Within the cap, the seats the diff needs come first: security for API/auth/secret/schema/migration/env paths, design system for UI files, then testing, performance and DX (`agent/lib/seats.ts`). Every stage prints `seats`, and `findings.md`'s Run notes name them.
+  - **Lighter model routing in the default mode.** Routine seats run on `sonnet`; Quinn, the documents and the checks stay on `opus`. aspira.json `models` can move them with `pr-reviewer.seats`, `pr-reviewer.lead` or `pr-reviewer.<agent>`.
+  - **One shared, budgeted review packet.** The packet every seat starts from now also carries the rule lines of the guideline pages beyond the required reading (a 12,000-character digest). Seats are told not to re-read those pages.
+  - **`/aspira-pr-reviewer <ticket> --pr <url>`.** Use it when build-feature stopped before opening the PR, or the PR was opened by hand. It validates the GitHub PR URL, sets the card's PR property, and moves the card to `In Review: Implementation` from `Ready: Plan` or `In Progress: Implementation`. It then writes the PR Review page and the PR comment instead of refusing. Without `--pr`, behaviour is unchanged. `--size` and `--full-review` are accepted too.
+  - **No more hung wait loops.** `build-feature.sh wait-step <output>` is the one wait for a step or fix report. It returns on `step-*.json` or on the `.json.accepted` name the driver renames it to. It exits 124 after `--timeout` (default 3600s), and it reaps its child on exit, INT, TERM and HUP. Step and fix stages print it as `wait.command`, and SKILL.md no longer tells the session to write its own `until … sleep` loop.
+  - **The project gate tells CI-only, missing infrastructure and pre-existing failures from real ones** (extends KIT-97):
+    - aspira.json `gates` entries take `ciOnly: true`: the check is recorded as not run, CI-only.
+    - They also take `baselineDiff: true`: a failing check is compared with the same command on the merge-base, cached per base sha. Failures the base shares are recorded as pre-existing in the Build Summary.
+    - Output showing only missing local infrastructure (ECONNREFUSED on localhost, no Docker CLI or daemon, testcontainers without a runtime) is recorded as not run, with the reason.
+    - A new failing test, a mixed infrastructure-plus-code failure, or a failure with no test names to compare still stops the run.
+
+### Patch Changes
+
+- c7f993d: Fixes for six bugs reported against kit 0.21.0 (NOM-11, NOM-44):
+
+  - **KIT-94: the groomer no longer rejects its own `### Follow-ups` heading.** `validateIdeaSummary` and the driver's `summaryHeadingProblem` now read one allowed-heading list (`IDEA_SUMMARY_HEADINGS`: `### Decisions`, `### Follow-ups`, `### Terms`). An `--autonomous` or take-recommended groom that records a may-go-on follow-up writes `groom.json` and ends ready.
+  - **KIT-95: a spec with no UI no longer ends incomplete on missing UI catalog evidence.** When the run only inferred UI from the idea's or spec's words and the touched paths (explore's touches, the draft's blast radius) name no UI file, the UI-evidence check is recorded as not applicable (`UI evidence: not applicable …` in `trace/checks.md`, `ui` in the report): no ui seat, no `list_components` requirement, no incomplete status. A spec that touches a UI file still needs the catalog read.
+  - **KIT-96: the planner replaces an empty Plan placeholder.** A pulled Plan page that is only the board's "No plan yet. …" placeholder (or empty) and has no review record no longer makes the export refuse `plan.review/`; the placeholder is kept under `trace/history` and the planner reaches a ready plan. A Plan page with real content and no review record is still protected.
+  - **KIT-97: the project gate has a `not run` status.** A gate command that cannot run in this environment (a missing optional dependency, a tool not installed) is recorded with `notRun` and its reason, distinct from pass and fail. When the rest of the gate is green the run goes on, and the Build Summary and the end of the run name the checks to repeat in a complete checkout. A real failure, or a `notRun` without the environment's evidence in its output, still stops the run; so does a gate where nothing could run.
+  - **KIT-98: decision option matching is tolerant.** `recommended` (and a ticked or chat answer) may name an option by its text with case, quotes, punctuation and spacing aside, by number or letter (`2`, `option 2`, `B`), or by a paraphrase that clearly picks exactly one option. The record keeps the option's exact text. Ambiguous or unrelated text is still refused. Rebuilding a decision record with equivalent wording keeps the prior answer, so settled questions are not asked again.
+  - **KIT-93: late Agent usage has a home.** Every step and fix stage prints `agentUsage` (a side file `.local/build-feature/usage/<nonce>.json` and the `build-feature.sh usage` command that writes it). The orchestrating session records each Agent notification there without holding the run, and a final notification replaces an interim one. The driver merges the side files into that run's steps at the summary and telemetry stages, so a report read before its usage arrived still ends with it. Usage stays with its run: a figure equal to an earlier run's same step, or longer than the step ran, is left out. A step total equal to the sum of its subagents is flagged double-counted, and the telemetry counts the subagents once. Step and fix prompts tell subagents to copy each `<usage>` block verbatim and leave missing values null, never estimates. This covers the implementor, code-analyzer and fix steps too.
+
 ## 0.21.0
 
 ### Minor Changes
