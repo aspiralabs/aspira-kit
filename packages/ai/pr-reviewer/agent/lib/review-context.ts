@@ -16,6 +16,7 @@ export function prContextFrom(context: ReviewContextFile, env: Record<string, st
     packet: context.packet,
     target: context.target,
     maxSeatCalls: maxSeatCalls(env),
+    ...(context.seats === undefined ? {} : { seats: context.seats }),
   }
 }
 

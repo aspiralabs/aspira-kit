@@ -10,6 +10,15 @@ import { parseCostSample } from '../lib/estimate.ts'
 import { LAUNCH_FILES, packageFile } from '../lib/package-dir.ts'
 import { buildPacket } from '../lib/packet.ts'
 import { writeContext } from '../lib/shared-prefix.ts'
+import { selectSeats } from '../lib/seats.ts'
+import { isSizeTier } from '@aspiralabs/ai/common/lib/size-tier'
+
+/** The cloud review's seats (SCOOP-66), from the changed paths and the launcher's PR_REVIEW_SIZE / PR_REVIEW_FULL_REVIEW. */
+export function cloudSeats(changed: readonly string[], env: Record<string, string | undefined> = process.env): { seats: ReturnType<typeof selectSeats>['seats']; seatReasons: string[] } {
+  const size = env.PR_REVIEW_SIZE?.trim().toLowerCase()
+  const selection = selectSeats({ changed, ...(isSizeTier(size) ? { size } : {}), fullReview: env.PR_REVIEW_FULL_REVIEW === '1' })
+  return { seats: selection.seats, seatReasons: selection.reasons }
+}
 import {
   LOCAL_BASE_FALLBACKS,
   LOCAL_EXCLUDES,
@@ -375,6 +384,9 @@ async function finish(
     changedLines: stats.additions + stats.deletions,
     personas: await readPersonas(),
     costSamples: await readCostSamples(),
+    // SCOOP-66: the seats scale with the size tier, from the diff (the cloud run has no ticket record): PR_REVIEW_SIZE
+    // and PR_REVIEW_FULL_REVIEW=1 are the launcher's --size and --full-review.
+    ...cloudSeats(reviewed),
   }
   const contextFile = await writeContext(extras.rootSessionId, context)
 

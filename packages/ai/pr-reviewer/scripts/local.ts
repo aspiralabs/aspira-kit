@@ -3,7 +3,8 @@ import { parseArgs } from 'node:util'
 import { readEffectiveAspira } from '@aspiralabs/ai/common/lib/aspira-config'
 import { agentVersion, recordAgentVersion } from '@aspiralabs/ai/common/lib/agent-version'
 import { exitCodeFor } from '@aspiralabs/ai/common/lib/run-status'
-import { TicketArgumentError } from '@aspiralabs/ai/common/lib/ticket'
+import { TicketArgumentError, parsePrUrl } from '@aspiralabs/ai/common/lib/ticket'
+import { parseSizeFlag } from '@aspiralabs/ai/common/lib/size-tier'
 import { afterRun, attachArg, beforeRun, handleRunError, sessionUsageStep, verifyRun, UsageError, type DriverTicketArgs } from '@aspiralabs/ai/common/lib/ticket-driver'
 import { FlowRefused, writeBoardTrace } from '@aspiralabs/ai/common/lib/ticket-flow'
 import { runLocal } from '../agent/lib/local.ts'
@@ -17,7 +18,7 @@ import { runLocal } from '../agent/lib/local.ts'
 // fetches the pages itself through the shared walk when none were given, and a missing
 // NOTION_TOKEN/KNOWLEDGE_PAGE or a --knowledge DIR that does not verify is reported blocked
 // (exit 1), not the old refused/3. Every step names the agent package that ran (`agent`).
-const usage = 'Usage: pnpm review:local --repo <absolute-repo> (--ticket [ID | URL] | --no-ticket <github-pr | absolute-repo-path>) [--branch B] [--base main] [--max-rounds N] [--output DIR] [--knowledge DIR] [--since DIR] [--max-cost USD] [--no-comment] [--force-pull] [--verify] [--finish] [--parent-run RUN:NONCE] [--attach JSON]'
+const usage = 'Usage: pnpm review:local --repo <absolute-repo> (--ticket [ID | URL] | --no-ticket <github-pr | absolute-repo-path>) [--branch B] [--base main] [--max-rounds N] [--output DIR] [--knowledge DIR] [--since DIR] [--max-cost USD] [--no-comment] [--force-pull] [--verify] [--finish] [--parent-run RUN:NONCE] [--attach JSON] [--pr URL] [--size xs|s|m|l] [--full-review]'
 const REFUSED = 3
 const SKILL = 'pr-reviewer' as const
 
@@ -47,12 +48,30 @@ try {
       finish: { type: 'boolean' },
       'parent-run': { type: 'string' },
       attach: { type: 'string' },
+      pr: { type: 'string' },
+      size: { type: 'string' },
+      'full-review': { type: 'boolean' },
     },
   })
   if (values.repo === undefined || positionals.length > 0 || (values.ticket !== undefined && values['no-ticket'] !== undefined)) throw new UsageError(usage)
   context = { skill: SKILL, repo: values.repo }
   const rounds = values['max-rounds']
-  ticketArgs = { positional: values['no-ticket'] ?? values.ticket, noTicket: values['no-ticket'] !== undefined, forcePull: values['force-pull'], parentRun: values['parent-run'] }
+  // SCOOP-66: --pr <url> hands over a PR the card does not name yet (build-feature stopped before opening it, or it
+  // was opened by hand): validated here, set on the card and the card moved to In Review: Implementation by the board stage.
+  let prUrl: string | undefined
+  if (values.pr !== undefined) {
+    if (values['no-ticket'] !== undefined) throw new FlowRefused('--pr links a PR to the ticket; with --no-ticket pass the PR itself as the source')
+    const parsed = parsePrUrl(values.pr)
+    if (parsed === null) throw new FlowRefused(`--pr ${values.pr} is not a GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>)`)
+    prUrl = parsed
+  }
+  let size: ReturnType<typeof parseSizeFlag>
+  try {
+    size = parseSizeFlag(values.size)
+  } catch (error) {
+    throw new FlowRefused(error instanceof Error ? error.message : String(error))
+  }
+  ticketArgs = { positional: values['no-ticket'] ?? values.ticket, noTicket: values['no-ticket'] !== undefined, forcePull: values['force-pull'], parentRun: values['parent-run'], ...(prUrl === undefined ? {} : { prUrl }) }
   const outputFor = (folder: string) => values.output ?? join(folder, 'pr-review')
   if (values.verify === true) {
     const verified = await verifyRun(context, { positional: values.ticket, attach: attachArg(values.attach) }, outputFor)
@@ -66,7 +85,7 @@ try {
       // With a ticket the source is its PR property; the gate already refused when it was unset. With pullRequest false
       // there is no PR: the ticket's worktree branch is reviewed against the repos entry's base as a local source, and the ticket stays so PR Review is still pushed.
       const noPr = before.kind === 'ticket' && !readEffectiveAspira(values.repo).config.pullRequest
-      const source = before.kind === 'none' ? before.path : noPr ? values.repo : before.ticket.pr
+      const source = before.kind === 'none' ? before.path : noPr ? values.repo : (before.ticket.pr || prUrl)
       if (source === undefined || source === '') throw new FlowRefused(`${before.kind === 'ticket' ? before.ticket.id : 'the ticket'} has no PR property set; the implementor sets it when it opens the PR`)
       const local = before.kind === 'none' || noPr
       const outputDir = before.kind === 'ticket' ? outputFor(before.folder) : values.output
@@ -83,6 +102,8 @@ try {
         ...(values['max-cost'] === undefined ? {} : { maxCost: Number(values['max-cost']) }),
         noComment: values['no-comment'] === true,
         finish: values.finish === true,
+        ...(size === undefined ? {} : { size }),
+        ...(values['full-review'] === true ? { fullReview: true } : {}),
       })
       if (!result.pending) await recordAgentVersion(result.dir, agent)
       if (!result.pending && before.kind === 'ticket') {

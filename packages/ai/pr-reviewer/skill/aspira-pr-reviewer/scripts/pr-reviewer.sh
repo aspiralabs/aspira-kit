@@ -211,7 +211,9 @@ absolute_source() {
 absolute_path() {
   if [[ $1 = /* ]]; then printf '%s\n' "$1"; else printf '%s/%s\n' "$PWD" "$1"; fi
 }
-SOURCE="" POSITIONAL="" NO_TICKET="" FORCE_PULL="" VERIFY="" REPO="" BRANCH="" BASE="" ROUNDS="" OUT="" KNOWLEDGE="" SINCE="" MAX_COST="" NO_COMMENT="" FINISH="" YES="" PARENT_RUN="" ATTACH="" T_RUN_ID="" T_RUN_STARTED=""
+SOURCE="" POSITIONAL="" NO_TICKET="" FORCE_PULL="" VERIFY="" REPO="" BRANCH="" BASE="" ROUNDS="" OUT="" KNOWLEDGE="" SINCE="" MAX_COST="" NO_COMMENT="" FINISH="" PR_URL="" SIZE="" FULL_REVIEW="" YES="" PARENT_RUN="" ATTACH="" T_RUN_ID="" T_RUN_STARTED=""
+# SCOOP-66 --pr: a full GitHub pull request URL only (owner/name#N is a PR reference, not a URL to put on the card).
+is_pr_url() { [[ $1 =~ ^https://(www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*(/(files|commits|checks|changes))?/?([?#].*)?$ ]]; }
 is_pr() { [[ $1 =~ ^(https?://(www\.)?github\.com/[^/]+/[^/]+/pull/[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+)/?$ ]]; }
 # --parent-run <run-id>:<nonce> marks a step of a build-feature run (KIT-19): ticket.ts and the local
 # driver check that it names the run's pending step, and the step writes and attaches no telemetry of
@@ -244,6 +246,9 @@ parse() {
       --output) [ $# -ge 2 ] || die "--output needs a path"; OUT=$(absolute_path "$2"); shift 2 ;;
       --knowledge) [ "$mode" = local ] || die "--knowledge is for local; the agent loads the guidelines itself"; [ $# -ge 2 ] || die "--knowledge needs a path"; KNOWLEDGE=$(absolute_path "$2"); shift 2 ;;
       --no-comment) NO_COMMENT=1; shift ;;
+      --pr) [ $# -ge 2 ] || die "--pr needs the pull request URL"; is_pr_url "$2" || { echo "$NAME: refused: --pr $2 is not a GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>)" >&2; exit 3; }; PR_URL=$2; shift 2 ;;
+      --size) [ $# -ge 2 ] || die "--size needs xs, s, m or l"; case $(printf '%s' "$2" | tr '[:upper:]' '[:lower:]') in xs|s|m|l) SIZE=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]') ;; *) die "--size takes xs, s, m or l, not \"$2\"" ;; esac; shift 2 ;;
+      --full-review) FULL_REVIEW=1; shift ;;
       --yes) YES=1; shift ;;
       --local) [ "$mode" = local ] || die "--local runs in this session: use the local command, not start"; shift ;;
       --cloud) [ "$mode" = start ] || die "--cloud runs the separate agent: use the start command, not local"; shift ;;
@@ -256,6 +261,7 @@ parse() {
   done
   check_parent_run
   [ -z "$PARENT_RUN" ] || [ -z "$NO_TICKET" ] || die "--parent-run names a step of a build-feature run on a ticket; it does not go with --no-ticket"
+  [ -z "$PR_URL" ] || [ -z "$NO_TICKET" ] || die "--pr links a PR to the ticket; with --no-ticket pass the PR itself as the source"
   if [ -n "$ROUNDS" ]; then
     [[ $ROUNDS =~ ^[0-9]+$ ]] && [ "$ROUNDS" -ge 1 ] && [ "$ROUNDS" -le 10 ] || die "--max-rounds must be 1..10"
   fi
@@ -282,7 +288,7 @@ parse() {
 ticket_start() {
   local out code line key value
   out=$(mktemp "${TMPDIR:-/tmp}/pr-reviewer-ticket.XXXXXX")
-  agent_node scripts/ticket.ts start "$POSITIONAL" --repo "$REPO" ${FORCE_PULL:+--force-pull} ${PARENT_RUN:+--parent-run "$PARENT_RUN"} > "$out"; code=$?
+  agent_node scripts/ticket.ts start "$POSITIONAL" --repo "$REPO" ${FORCE_PULL:+--force-pull} ${PARENT_RUN:+--parent-run "$PARENT_RUN"} ${PR_URL:+--pr-url "$PR_URL"} > "$out"; code=$?
   if [ "$code" != 0 ]; then rm -f "$out"; exit "$code"; fi
   T_FOLDER="" T_ID="" T_TITLE="" T_URL="" T_BEFORE="" T_STATUS="" T_PR=""
   while IFS= read -r line; do
@@ -325,7 +331,7 @@ cmd_start() {
     ticket_start
     folder=$T_FOLDER
     SOURCE=$T_PR
-    [ -n "$SOURCE" ] || die "$T_ID has no PR property set; the implementor sets it when it opens the PR"
+    [ -n "$SOURCE" ] || die "$T_ID has no PR property set; the implementor sets it when it opens the PR, or pass --pr <url> to link one"
     OUT=${OUT:-"$folder/pr-review"}
     printf 'ticket: %s %s (%s)\nstatus: %s -> %s\nfolder: %s\n' "$T_ID" "$T_TITLE" "$T_URL" "$T_BEFORE" "$T_STATUS" "$folder"
   fi
@@ -374,7 +380,7 @@ if [ -n "$FOLDER" ]; then
 fi
 RUNNER
   chmod +x "$run/run.sh"
-  AGENT="$AGENT" AGENT_RUNTIME="$AGENT_RUNTIME" EVE="$eve" PROMPT="$prompt" RUN="$run" FOLDER="$folder" REPO="$REPO" OUTPUT="$OUT" RUN_ID="$T_RUN_ID" RUN_STARTED="$T_RUN_STARTED" PARENT_RUN="$PARENT_RUN" screen -dmS "pr-review-$(basename "$run")" "$run/run.sh"
+  AGENT="$AGENT" AGENT_RUNTIME="$AGENT_RUNTIME" EVE="$eve" PROMPT="$prompt" RUN="$run" FOLDER="$folder" REPO="$REPO" OUTPUT="$OUT" RUN_ID="$T_RUN_ID" RUN_STARTED="$T_RUN_STARTED" PARENT_RUN="$PARENT_RUN" PR_REVIEW_SIZE="$SIZE" PR_REVIEW_FULL_REVIEW="$FULL_REVIEW" screen -dmS "pr-review-$(basename "$run")" "$run/run.sh"
   printf 'started\nrun: %s\nsource: %s\n' "$run" "$SOURCE"
   agent_line
 }
@@ -399,6 +405,9 @@ cmd_local() {
   [ -z "$FINISH" ] || args+=(--finish)
   [ -z "$PARENT_RUN" ] || args+=(--parent-run "$PARENT_RUN")
   [ -z "$ATTACH" ] || args+=(--attach "$ATTACH")
+  [ -z "$PR_URL" ] || args+=(--pr "$PR_URL")
+  [ -z "$SIZE" ] || args+=(--size "$SIZE")
+  [ -z "$FULL_REVIEW" ] || args+=(--full-review)
   command -v node >/dev/null || die "node is not installed"
   resolve_agent
   agent_node scripts/local.ts "${args[@]}"
@@ -451,5 +460,5 @@ case ${1:-} in
   status) shift; cmd_status "$@" ;;
   wait|watch) shift; cmd_wait "$@" ;;
   load-knowledge) shift; cmd_load_knowledge "$@" ;;
-  *) die "usage: pr-reviewer.sh start [TICKET | SOURCE --no-ticket] [--force-pull] [--repo DIR] [--branch B] [--base main] [--max-rounds N] [--max-cost USD] [--since DIR] [--no-comment] [--output DIR] [--yes] [--parent-run RUN:NONCE] | status RUN | wait RUN [--max SECONDS] | local [TICKET | SOURCE --no-ticket] [--force-pull] [--verify] [--repo DIR] [--branch B] [--base main] [--max-rounds N] [--max-cost USD] [--since DIR] [--no-comment] [--output DIR] [--knowledge DIR] [--finish] [--parent-run RUN:NONCE] [--attach JSON] | load-knowledge --out DIR" ;;
+  *) die "usage: pr-reviewer.sh start [TICKET | SOURCE --no-ticket] [--force-pull] [--repo DIR] [--branch B] [--base main] [--max-rounds N] [--max-cost USD] [--since DIR] [--no-comment] [--output DIR] [--yes] [--parent-run RUN:NONCE] [--pr URL] [--size xs|s|m|l] [--full-review] | status RUN | wait RUN [--max SECONDS] | local [TICKET | SOURCE --no-ticket] [--force-pull] [--verify] [--repo DIR] [--branch B] [--base main] [--max-rounds N] [--max-cost USD] [--since DIR] [--no-comment] [--output DIR] [--knowledge DIR] [--finish] [--parent-run RUN:NONCE] [--attach JSON] [--pr URL] [--size xs|s|m|l] [--full-review] | load-knowledge --out DIR" ;;
 esac

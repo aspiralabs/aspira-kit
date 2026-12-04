@@ -104,7 +104,7 @@ export default defineWorkflowTool({
     }
 
     // The budget pre-check: one round estimated above the budget is refused before any model call.
-    const check = oneRoundCheck({ changedLines: context.changedLines, seats: SEATS.length, samples: context.costSamples, maxCostUsd: budget })
+    const check = oneRoundCheck({ changedLines: context.changedLines, seats: (context.seats ?? SEATS).length, samples: context.costSamples, maxCostUsd: budget })
     if (check.exceeds) {
       return {
         label,
@@ -130,7 +130,7 @@ export default defineWorkflowTool({
     const run = (tasks: PlanTask[]) => Promise.all(tasks.map((task) => ctx.agent(task.agent, { message: turnMessage(context.personas[task.agent], task.prompt), outputSchema: OUTPUT_SCHEMAS[task.kind] })))
     // One seat call writes the shared prefix to the cache before the six parallel seats read it:
     // a provider only serves a cache entry once the request that wrote it has started answering.
-    const warm = settings.warmCache ? () => ctx.agent('ava', { message: WARM_UP_MESSAGE }).then(() => undefined) : undefined
+    const warm = settings.warmCache ? () => ctx.agent((context.seats ?? SEATS)[0]!, { message: WARM_UP_MESSAGE }).then(() => undefined) : undefined
     const result = yield* runReviewLoop({ pr, maxRounds, run, spent: () => spentStep(rootSessionId), maxCostUsd: budget, ...(warm === undefined ? {} : { warm }) })
 
     // The check outputs, validated once more rather than cast: planStep stored what the schema accepted.

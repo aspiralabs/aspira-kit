@@ -279,7 +279,26 @@ export type PrContext = {
   target?: ReviewTarget | null
   /** Tool calls a seat may make per round. DEFAULT_MAX_SEAT_CALLS when absent. */
   maxSeatCalls?: number
+  /** SCOOP-66: the seats this review runs (seats.ts's selection), in canonical order. All six when absent. */
+  seats?: readonly Seat[]
+  /** SCOOP-66: the packet carries the guidelines' rule digest, so a seat opens a page only for a rule it cuts. */
+  packetRules?: boolean
 }
+
+/** The seats a review runs: its selection, else all six. */
+export const seatsOf = (pr: Pick<PrContext, 'seats'>): readonly Seat[] => (pr.seats === undefined || pr.seats.length === 0 ? SEATS : pr.seats)
+
+const NUMBER_WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five']
+/** The opening sentence about the other seats: "Five other seats are", or the panel this review runs. */
+function otherSeats(who: Seat, pr: PrContext): string {
+  if (seatsOf(pr).length === SEATS.length) return 'Five other seats are reviewing the same diff in parallel through their own lenses'
+  const others = seatsOf(pr).filter((seat) => seat !== who)
+  if (others.length === 0) return 'No other seat is reviewing this diff: the size tier gave it one lens, yours, so cover what the change needs from it'
+  return `${NUMBER_WORDS[others.length] ?? String(others.length)} other seat${others.length === 1 ? ' is' : 's are'} reviewing the same diff in parallel through their own lenses (${others.map((seat) => `${DISPLAY_NAME[seat]}, ${LENS[seat]}`).join('; ')}); the size tier left the other lenses out`
+}
+
+/** How Quinn names the reviewers. */
+const reviewersWord = (pr: PrContext): string => (seatsOf(pr).length === SEATS.length ? 'six reviewers' : `${seatsOf(pr).length} reviewer${seatsOf(pr).length === 1 ? '' : 's'}`)
 
 const pathsOf = (pr: PrContext): WorkspacePaths => pr.paths ?? SANDBOX_PATHS
 const sinceOf = (pr: PrContext) => pr.target?.since ?? null
@@ -293,7 +312,7 @@ const knowledgeSection = (pr: PrContext) =>
     ? ''
     : `
 
-${pr.knowledgeRequiredFile === undefined || pr.knowledgeRequiredFile === null ? '' : `Required reading is ${pr.knowledgeRequiredFile}: the pages every reviewer must ingest in full.${pr.packet === undefined || pr.packet === null ? ` Your first command is \`cat ${pr.knowledgeRequiredFile}\`.` : ' It is in the packet above under "Required reading"; do not read the file again.'} Read every line; never pipe a knowledge file through \`head\` or grep it for headings. A rule there that names a check is a step you run before writing a finding. `}The org's engineering guidelines are at ${pr.knowledgePath}, indexed in ${pr.knowledgePath}/INDEX.md. Read the pages that cover what this diff touches. A guideline is a rule, not a preference: a change that contradicts one is a finding at the severity the guideline implies, citing the file. Where the guidelines are silent, review on the merits as usual. Cite guideline files; do not quote them at length.`
+${pr.knowledgeRequiredFile === undefined || pr.knowledgeRequiredFile === null ? '' : `Required reading is ${pr.knowledgeRequiredFile}: the pages every reviewer must ingest in full.${pr.packet === undefined || pr.packet === null ? ` Your first command is \`cat ${pr.knowledgeRequiredFile}\`.` : ' It is in the packet above under "Required reading"; do not read the file again.'} Read every line; never pipe a knowledge file through \`head\` or grep it for headings. A rule there that names a check is a step you run before writing a finding. `}The org's engineering guidelines are at ${pr.knowledgePath}, indexed in ${pr.knowledgePath}/INDEX.md. ${pr.packetRules === true ? 'Their rule lines are in the packet above under "Rules from the guidelines": do not read the pages again; open one only for a rule the packet marks cut, or to cite its context.' : 'Read the pages that cover what this diff touches.'} A guideline is a rule, not a preference: a change that contradicts one is a finding at the severity the guideline implies, citing the file. Where the guidelines are silent, review on the merits as usual. Cite guideline files; do not quote them at length.`
 
 const repoSection = (pr: PrContext) =>
   pr.repoPath === null
@@ -417,7 +436,7 @@ export function fullPrompt(pr: PrContext, persona: string, turn: string): string
 
 /** Round 1 for a seat: what this turn asks for. The packet and the shared rules are in the prefix. */
 export function openingPrompt(who: Seat, pr: PrContext): string {
-  return `You are ${DISPLAY_NAME[who]}, the ${LENS[who]} seat. This is round 1 of a review of ${pr.label}. Five other seats are reviewing the same diff in parallel through their own lenses, and Quinn verifies all of it after every round. You do not know which model any of them is. Do not defer to them. The packet and the review instructions above apply to you in full.
+  return `You are ${DISPLAY_NAME[who]}, the ${LENS[who]} seat. This is round 1 of a review of ${pr.label}. ${otherSeats(who, pr)}, and Quinn verifies all of it after every round. You do not know which model any of them is. Do not defer to them. The packet and the review instructions above apply to you in full.
 
 ${protocol(who, 1, pr)}`
 }
@@ -437,7 +456,7 @@ export function verifyPrompt(round: number, pr: PrContext): string {
       ? ''
       : `
 - This is a re-review of \`${since.sha}\`..\`${pr.target?.headSha ?? ''}\`. Rule on each seat's answer to each previous finding too: \`[ID] fixed — confirmed\` when the line it cites is in the delta and does what the seat says, else \`[ID] still open\`. REJECT a new finding on code the delta does not change, as always.`
-  return `You are Quinn, the verification seat for the review of ${pr.label}. You are independent of the six reviewers twice over: they hunt and you check, and you run on a different model family than any of them. You raise no findings of your own. Your job is to keep the list honest. The packet and the review instructions above apply to you in full; the finding rules there are what you hold the seats to.
+  return `You are Quinn, the verification seat for the review of ${pr.label}. You are independent of the ${reviewersWord(pr)} twice over: they hunt and you check, and you run on a different model family than any of them. You raise no findings of your own. Your job is to keep the list honest. The packet and the review instructions above apply to you in full; the finding rules there are what you hold the seats to.
 
 Read every file under ${roundsDir}/ — all seats, all rounds including your own earlier rulings — in one \`read_files\` call. For every finding that is still open, check the actual code at the path and lines it cites and cross-reference it against the diff: fetch the hunks of the cited files, and only those, with one \`read_diff\` call, and the cited code at HEAD with one \`read_files\` call, before you write.${packet ? ' The packet above is the index, not the diff; a finding on a path the index does not list is on code the diff does not change.' : ''}
 

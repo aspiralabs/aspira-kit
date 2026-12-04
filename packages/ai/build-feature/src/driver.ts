@@ -56,7 +56,7 @@ import { MODELS as REVIEWER_MODELS } from '@aspiralabs/ai/pr-reviewer/models'
 import { acceptApproval, approvalFor, invocationApproval, recordApproval } from '#build-feature/approval.ts'
 import { buildRunStatus, buildStopSchema, type BuildStop } from '#build-feature/build-status.ts'
 import { addTaken, collectTakenDecisions, isDecisionStep, openDecisions, takenKeyOf } from '#build-feature/decisions.ts'
-import { gatePhase } from '#build-feature/gate.ts'
+import { configuredGateSchema, gatePhase } from '#build-feature/gate.ts'
 import { visualVerifyPhase } from '#build-feature/visual-verify.ts'
 import { ensureKnowledge, knowledgeFlag } from '#build-feature/knowledge.ts'
 import { effortFor, modelFor, parseModels, subagentModels, type Role } from '#build-feature/models.ts'
@@ -115,7 +115,7 @@ export type DriverInput = {
   env: NodeJS.ProcessEnv
 }
 
-const aspiraSchema = z.looseObject({ board: z.string().optional(), repository: z.string().optional(), app: z.string().optional(), releases: z.string().optional(), knowledge: z.string().optional(), models: z.unknown().optional(), gates: z.array(z.object({ cwd: z.string().optional(), command: z.string().min(1) })).optional(), dev: devServerSchema.optional(), statusFlow: z.boolean().optional(), pullRequest: z.boolean().optional(), guidelines: z.string().optional(), workRoot: z.string().optional(), extend: z.record(z.string(), z.array(z.string())).optional(), repos: z.record(z.string(), z.looseObject({ path: z.string() })).optional() })
+const aspiraSchema = z.looseObject({ board: z.string().optional(), repository: z.string().optional(), app: z.string().optional(), releases: z.string().optional(), knowledge: z.string().optional(), models: z.unknown().optional(), gates: z.array(configuredGateSchema).optional(), dev: devServerSchema.optional(), statusFlow: z.boolean().optional(), pullRequest: z.boolean().optional(), guidelines: z.string().optional(), workRoot: z.string().optional(), extend: z.record(z.string(), z.array(z.string())).optional(), repos: z.record(z.string(), z.looseObject({ path: z.string() })).optional() })
 export type Aspira = z.infer<typeof aspiraSchema>
 
 /** What every handler works from. */
@@ -241,6 +241,12 @@ async function reserveNewRunId(folder: string, state: RunState, now: string): Pr
 /** The launcher the orchestrating session runs to record an Agent notification's numbers (KIT-93). */
 export const USAGE_LAUNCHER = '~/.claude/skills/aspira-build-feature/scripts/build-feature.sh usage'
 
+/** The bounded wait for a step or fix report (SCOOP-66): returns on <output> or <output>.accepted, never runs forever. */
+export const WAIT_LAUNCHER = '~/.claude/skills/aspira-build-feature/scripts/build-feature.sh wait-step'
+/** How long one wait-step call waits before it exits 124; the session then checks the subagent and waits again. */
+export const WAIT_TIMEOUT_SECONDS = 3600
+export const waitOf = (output: string): { command: string; timeoutSeconds: number } => ({ command: `${WAIT_LAUNCHER} ${output} --timeout ${WAIT_TIMEOUT_SECONDS}`, timeoutSeconds: WAIT_TIMEOUT_SECONDS })
+
 /**
  * Where the session records the Agent tool's numbers for a step or fix subagent (KIT-93): the side file of
  * this stage's nonce, and the command that writes it, with the notification's <usage> values to fill in.
@@ -256,7 +262,7 @@ function pend(ctx: Ctx, state: RunState, kind: StageKind, body: (output: string)
   // The session writes the answer here; the directory exists before the stage is printed (KIT-49: a worktree stage's did not).
   mkdirSync(join(ctx.dir, 'stages'), { recursive: true })
   const output = join(ctx.dir, 'stages', `${kind}-${nonce}.json`)
-  const stage: Stage = { stage: kind, runId: ctx.runId, nonce, output, ...body(output), ...(kind === 'step' || kind === 'fix' ? { agentUsage: agentUsageOf(ctx, nonce) } : {}) }
+  const stage: Stage = { stage: kind, runId: ctx.runId, nonce, output, ...body(output), ...(kind === 'step' || kind === 'fix' ? { agentUsage: agentUsageOf(ctx, nonce), wait: waitOf(output) } : {}) }
   checkNotion(stage)
   const pending: Pending = { kind, nonce, output, stage, startedAt: options.startedAt ?? ctx.input.now, ...(options.phase === undefined ? {} : { phase: options.phase }), ...(options.data === undefined ? {} : { data: options.data }) }
   return { state: { ...state, pending }, stage }

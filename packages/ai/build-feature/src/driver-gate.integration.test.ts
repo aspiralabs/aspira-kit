@@ -6,6 +6,8 @@
 // T12, T14-T26, T34-T36, T42-T44. The stage contract is described in driver.test-helper.ts.
 
 import { execFile } from 'node:child_process'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, describe, expect, it } from 'vitest'
 import { BOARD, REPOSITORY, RESUME_CLOUD, cleanup, ofKind, project } from './driver.test-helper.ts'
@@ -192,5 +194,79 @@ describe('KIT-67 T35: a gate command in an isolated worktree sees the branch dat
       (error: { stdout?: string }) => `failed: ${error.stdout ?? ''}`,
     )
     expect({ stage: next.stage?.stage, printed: shell, leaked: JSON.stringify(next.stage).includes(BRANCH_URL) || next.text.includes(BRANCH_URL) }).toEqual({ stage: 'gate', printed: BRANCH_URL, leaked: false })
+  }, SLOW)
+})
+
+// SCOOP-66: `pnpm test:integration` failed the same 10 files / 35 tests on main without Docker/VROOM, and the run stopped
+// before static analysis and the PR. aspira.json gates may now mark a check ciOnly or baselineDiff, and an output that
+// shows only missing local infrastructure is not run. A genuine new failure still stops the run (KIT-97).
+describe('SCOOP-66: ciOnly, infrastructure-unavailable and baselineDiff gate checks', () => {
+  const ASSERT = ' FAIL  test/vroom.test.ts > routes > solves\nAssertionError: expected 1 to be 2'
+  const NEW = ' FAIL  test/new.test.ts > breaks\nAssertionError: expected 3 to be 4'
+  const gates = (integration: Record<string, unknown>) => [{ command: 'pnpm check' }, { command: 'pnpm test:integration', ...integration }]
+  async function built(integration: Record<string, unknown> = {}) {
+    const h = await project({ status: 'Ready: Plan', aspira: { board: BOARD, repository: REPOSITORY, gates: gates(integration) } })
+    const implementor = await h.advance({}, await h.start())
+    await h.report(implementor.stage!, 'complete')
+    return { h, next: await h.advance() }
+  }
+  const ok = { command: 'pnpm check', exitCode: 0, output: 'ok' }
+
+  it('does not run a ciOnly check, records it not run (CI-only) and goes on', async () => {
+    const { h, next } = await built({ ciOnly: true })
+    const listed = { commands: next.stage?.commands, ciOnly: next.stage?.ciOnly }
+    await h.answer(next.stage!, { results: [ok] })
+    const after = await h.advance()
+    await h.stop()
+    const summary = await h.summary()
+    expect({ listed, next: commandOf(after), line: summary.includes('- `pnpm test:integration`: not run (CI-only); it runs in CI') }).toEqual({ listed: { commands: ['pnpm check'], ciOnly: ['pnpm test:integration'] }, next: '/aspira-code-analyzer KIT-11 --app .', line: true })
+  }, SLOW)
+
+  it('records a docker-unavailable failure as not run with its reason, without the session marking it', async () => {
+    const { h, next } = await built()
+    await h.answer(next.stage!, { results: [ok, { command: 'pnpm test:integration', exitCode: 1, output: 'Error: Could not find a working container runtime strategy' }] })
+    const after = await h.advance()
+    await h.stop()
+    expect({ next: commandOf(after), reason: (await h.summary()).includes('not run (infrastructure unavailable: testcontainers found no container runtime') }).toEqual({ next: '/aspira-code-analyzer KIT-11 --app .', reason: true })
+  }, SLOW)
+
+  it('stops on a mixed infrastructure + code failure', async () => {
+    const { h, next } = await built()
+    await h.answer(next.stage!, { results: [ok, { command: 'pnpm test:integration', exitCode: 1, output: `connect ECONNREFUSED 127.0.0.1:3000\n${ASSERT}` }] })
+    const end = await h.advance()
+    expect({ end: end.stage?.stage, stopped: (await h.summary()).includes('the project gate failed: `pnpm test:integration` exited 1') }).toEqual({ end: 'end', stopped: true })
+  }, SLOW)
+
+  it('runs the baseline on the merge-base once, reads identical failures as pre-existing and goes on, then reuses the cache', async () => {
+    const { h, next } = await built({ baselineDiff: true })
+    await h.answer(next.stage!, { results: [ok, { command: 'pnpm test:integration', exitCode: 1, output: ASSERT }] })
+    const baseline = await h.advance()
+    const body = { part: baseline.stage?.part, baseSha: baseline.stage?.baseSha, commands: baseline.stage?.commands }
+    await h.answer(baseline.stage!, { results: [{ command: 'pnpm test:integration', exitCode: 1, output: ASSERT }] })
+    const after = await h.advance()
+    await h.stop()
+    const summary = await h.summary()
+    const cache = JSON.parse(await readFile(join(dirname(h.folder), '.local', 'gate-baseline', `${h.base}.json`), 'utf8')) as { baseSha: string }
+    expect({ body, next: commandOf(after), pre: summary.includes('pre-existing: the 1 failing test also fails on the base'), cache: cache.baseSha }).toEqual({ body: { part: 'baseline', baseSha: h.base, commands: ['pnpm test:integration'] }, next: '/aspira-code-analyzer KIT-11 --app .', pre: true, cache: h.base })
+  }, SLOW)
+
+  it('uses a cached baseline for the same base sha with no baseline stage', async () => {
+    const { h, next } = await built({ baselineDiff: true })
+    const file = join(dirname(h.folder), '.local', 'gate-baseline', `${h.base}.json`)
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, JSON.stringify({ baseSha: h.base, results: { ['.\u0000pnpm test:integration']: { exitCode: 1, output: ASSERT, failures: ['test/vroom.test.ts > routes > solves'] } } }))
+    await h.answer(next.stage!, { results: [ok, { command: 'pnpm test:integration', exitCode: 1, output: ASSERT }] })
+    const after = await h.advance()
+    expect(commandOf(after)).toBe('/aspira-code-analyzer KIT-11 --app .')
+  }, SLOW)
+
+  it('stops on a new failure on top of the baseline, naming it', async () => {
+    const { h, next } = await built({ baselineDiff: true })
+    await h.answer(next.stage!, { results: [ok, { command: 'pnpm test:integration', exitCode: 1, output: `${ASSERT}\n${NEW}` }] })
+    const baseline = await h.advance()
+    await h.answer(baseline.stage!, { results: [{ command: 'pnpm test:integration', exitCode: 1, output: ASSERT }] })
+    const end = await h.advance()
+    const summary = await h.summary()
+    expect({ end: end.stage?.stage, named: summary.includes('`test/new.test.ts > breaks`') }).toEqual({ end: 'end', named: true })
   }, SLOW)
 })

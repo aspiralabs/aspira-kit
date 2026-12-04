@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { INDEX_FILE, KNOWLEDGE_ENV, KNOWLEDGE_PATH, MAX_DEPTH, MAX_PAGES, REQUIRED_ENV, REQUIRED_FILE, pageIdFrom, parseRequired } from '@aspiralabs/ai/common/lib/knowledge'
-import { sessionModel, type SessionModel } from '@aspiralabs/ai/common/lib/session-model'
+import { type SessionModel } from '@aspiralabs/ai/common/lib/session-model'
 import { taskModel, type Effort } from '@aspiralabs/ai/common/lib/model-config'
 import { folderRootOf, parseProvenance, verifyKnowledgeDir } from '@aspiralabs/ai/common/lib/knowledge-snapshot'
 import { walkKnowledge, writeKnowledgeFolder } from '@aspiralabs/ai/common/lib/knowledge-walk'
@@ -27,7 +27,9 @@ import { useCodebaseMap } from '@aspiralabs/ai/map-codebase'
 import { z } from 'zod'
 import { changedFromPatch, outsideBlastRadius, parseBlastRadius, withBlastRadiusFinding, type BlastCheck } from './blast-radius.ts'
 import { maxSeatCalls } from './call-cap.ts'
-import { MODELS } from './models.ts'
+import { SESSION_ROUTING, routeOf } from './models.ts'
+import { seatsLine, selectSeats, type SeatSelection } from './seats.ts'
+import { SIZE_TIERS, type SizeTier } from '@aspiralabs/ai/common/lib/size-tier'
 import { appendRunNotes, sortFindingsMarkdown } from './findings.ts'
 import { countsFromFindings, reviewCommentBody, upsertReviewComment, type GithubPr } from './github-comment.ts'
 import {
@@ -42,7 +44,7 @@ import {
   type Fetch,
   type RawDiff,
 } from './local-source.ts'
-import { buildPacket, type PacketStats } from './packet.ts'
+import { buildPacket, rulesDigest, type PacketStats } from './packet.ts'
 import { REVIEW_DIR, REVIEW_SUBDIR, ignoreRule, needsIgnoreRule, parsePrSource, ticketFolder, patchStats, renderPrMeta, splitChanged, truncatePatch, type PrMeta } from './pr.ts'
 import { planStep, type DonePlan, type PlanTask, type Stage } from './plan.ts'
 import {
@@ -61,8 +63,10 @@ import {
   workspacePaths,
   type Counts,
   type OutputKind,
+  SEATS,
   type PrContext,
   type Reviewer,
+  type Seat,
   type Verdict,
 } from './review.ts'
 import { headShaFromFindings, packetStatsSchema, reviewTargetSchema, stampReviewed, type ReviewTarget } from './target.ts'
@@ -99,7 +103,14 @@ export type LocalInput = {
   sessionRepo?: string
   /** The ticket's working folder, where the Blast radius check finds the spec. */
   ticketDir?: string
+  /** SCOOP-66: --size, the size tier the seats scale with (never below m on a risky diff). */
+  size?: SizeTier
+  /** SCOOP-66: --full-review, all six seats whatever the tier. */
+  fullReview?: boolean
 }
+
+/** The seats a review runs, as the stage and the export report them (SCOOP-66). */
+export type SeatReport = { tier: SizeTier; tierFrom: SeatSelection['tierFrom']; seats: Reviewer[]; cap: number; reasons: string[]; routing: typeof SESSION_ROUTING }
 
 /** Seams for tests: GitHub, the token, the clone remote, where reviews/ lives and where the agent's sources are. */
 export type LocalDeps = {
@@ -137,6 +148,8 @@ export type LocalPending = {
   target: ReviewTarget
   /** The packet every prompt starts with: its size and what it holds. */
   packet: PacketStats
+  /** SCOOP-66: the tier, the seats it runs and why, and the model routing. */
+  seats: SeatReport
   tasks: LocalTask[]
 }
 
@@ -170,6 +183,8 @@ export type LocalDone = {
   comment: CommentResult | null
   /** agent/instructions.md as it is now: the session reports the review by it. */
   orchestrator: { path: string; text: string }
+  /** SCOOP-66: the tier, the seats it ran and why. */
+  seats: SeatReport
 }
 
 /** Either the next stage or the finished review. */
@@ -216,6 +231,10 @@ type State = {
   documents: string[]
   /** The Run notes line about the codebase map, fixed by the first call. */
   mapReport: string | null
+  /** SCOOP-66: the seat selection, fixed by the first call. A review started before it ran all six. */
+  selection: { tier: SizeTier; tierFrom: SeatSelection['tierFrom']; seats: Seat[]; cap: number; reasons: string[] }
+  /** SCOOP-66: the packet carries the guidelines' rule digest. */
+  packetRules: boolean
 }
 
 const targetSchema: z.ZodType<ReviewTarget> = reviewTargetSchema
@@ -232,6 +251,10 @@ const stateSchema: z.ZodType<State> = z.object({
   maxCost: z.number().nullable(),
   documents: z.array(z.string()).default([]),
   mapReport: z.string().nullable().default(null),
+  selection: z
+    .object({ tier: z.enum(SIZE_TIERS), tierFrom: z.enum(['recorded', 'flag', 'diff']), seats: z.array(z.enum(SEATS)), cap: z.number(), reasons: z.array(z.string()) })
+    .default({ tier: 'l', tierFrom: 'diff', seats: [...SEATS], cap: 6, reasons: ['started before seat tiering: all six seats'] }),
+  packetRules: z.boolean().default(false),
 })
 
 type Loaded = {
@@ -627,6 +650,37 @@ async function blastRadiusCheck(input: LocalInput, loaded: Loaded, headSha: stri
   return { check: outside === null ? null : { outside, specFile, entries: declared }, notes }
 }
 
+/**
+ * The size tier the ticket's spec writer or planner recorded (trace/review.json `sizeTier`), the planner's first:
+ * it read the spec's Blast radius. Null when neither recorded one.
+ */
+export async function recordedTier(ticketDir: string): Promise<SizeTier | null> {
+  for (const file of [join('plan.review', 'trace', 'review.json'), join('spec.reviewed', 'trace', 'review.json')]) {
+    const text = await readFile(join(ticketDir, file), 'utf8').catch(() => null)
+    if (text === null) continue
+    try {
+      const tier = (JSON.parse(text) as { sizeTier?: { tier?: unknown } }).sizeTier?.tier
+      if (typeof tier === 'string' && (SIZE_TIERS as readonly string[]).includes(tier)) return tier as SizeTier
+    } catch {
+      // an unreadable record names no tier
+    }
+  }
+  return null
+}
+
+/**
+ * The model a task runs on (SCOOP-66, KIT-48): `pr-reviewer.<agent>` in aspira.json models first, then
+ * `pr-reviewer.seats` or `pr-reviewer.lead`, then SESSION_ROUTING: the seats on the lighter model, the lead turns
+ * (Quinn, the documents, the checks) on the strong one.
+ */
+export function routedModel(agent: Reviewer, stage: Stage, from: string): { model: SessionModel; effort?: Effort } {
+  const route = routeOf(stage)
+  const routed = taskModel(`pr-reviewer.${route}`, SESSION_ROUTING[route] as SessionModel, from)
+  const chosen = taskModel(`pr-reviewer.${agent}`, routed.model as SessionModel, from)
+  const effort = chosen.effort ?? routed.effort
+  return { model: chosen.model as SessionModel, ...(effort === undefined ? {} : { effort }) }
+}
+
 /** One step of a --local review: the next stage's tasks, or the exported review. */
 export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise<LocalResult> {
   if (input.maxRounds !== undefined && (!Number.isInteger(input.maxRounds) || input.maxRounds < 1 || input.maxRounds > MAX_ROUNDS_LIMIT)) {
@@ -694,8 +748,13 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
     if (loaded.previousFindings !== null) await writeFile(paths.files.previousFindings, loaded.previousFindings)
     await loaded.materialize()
     const map = await mapForReview(input, loaded, reviewed)
+    // SCOOP-66: the seats scale with the size tier; the rule lines every seat would read are in the packet once.
+    const recorded = input.ticketDir === undefined ? null : await recordedTier(input.ticketDir)
+    const chosen = selectSeats({ changed: reviewed, recorded, ...(input.size === undefined ? {} : { size: input.size }), fullReview: input.fullReview === true })
+    const digest = rulesDigest(knowledge.files, [basename(REQUIRED_FILE), basename(INDEX_FILE)])
     // The packet, once: what load-pr builds before round 1, from the tree the seats read.
     const packet = buildPacket({
+      rules: digest?.text ?? null,
       label: meta.label,
       description: prMd,
       patch,
@@ -719,6 +778,8 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
       maxCost: input.maxCost ?? null,
       documents: [],
       mapReport: map.report,
+      selection: { tier: chosen.tier, tierFrom: chosen.tierFrom, seats: chosen.seats, cap: chosen.cap, reasons: chosen.reasons },
+      packetRules: digest !== null,
     }
     // Written last: a first call that failed half way starts over rather than resuming a broken setup.
     await writeFile(stateFile, JSON.stringify(state, null, 2))
@@ -736,7 +797,10 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
     packet: packetText,
     target: state.target,
     maxSeatCalls: maxSeatCalls(env),
+    seats: state.selection.seats,
+    ...(state.packetRules ? { packetRules: true } : {}),
   }
+  const seatReport: SeatReport = { ...state.selection, routing: SESSION_ROUTING }
   const outputFile = (id: string) => join(work, 'outputs', `${id}.json`)
   const raw = new Map<string, unknown>()
   const handedBack = new Map<string, string>()
@@ -788,10 +852,10 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}): Promise
       const system = sources.seat(task.agent)
       const document = DOCUMENT_TURNS.find((turn) => turn.id === task.id)
       await writeFile(prompt, renderTaskPrompt(task, output, { path: system, text: await readFile(system, 'utf8') }, pr, document && paths.files[document.file]))
-      tasks.push({ id: task.id, agent: task.agent, prompt, output, schema: SCHEMA_NAMES[task.kind], ...taskModel(`pr-reviewer.${task.agent}`, sessionModel(MODELS[task.agent] ?? MODELS['pr-reviewer'])), ...(task.error === undefined ? {} : { error: task.error }), ...(retry === undefined ? {} : { retry }) })
+      tasks.push({ id: task.id, agent: task.agent, prompt, output, schema: SCHEMA_NAMES[task.kind], ...routedModel(task.agent, task.stage, pr.repoPath ?? process.cwd()), ...(task.error === undefined ? {} : { error: task.error }), ...(retry === undefined ? {} : { retry }) })
     }
     await writeFile(stateFile, JSON.stringify(state, null, 2))
-    return { pending: true, status: 'pending', stage: plan.stage, round: plan.round, maxRounds: state.maxRounds, workDir: work, orchestrator: sources.orchestrator, target: state.target, packet: state.packet, tasks }
+    return { pending: true, status: 'pending', stage: plan.stage, round: plan.round, maxRounds: state.maxRounds, workDir: work, orchestrator: sources.orchestrator, target: state.target, packet: state.packet, seats: seatReport, tasks }
   }
 
   const orchestrator = { path: sources.orchestrator, text: await readFile(sources.orchestrator, 'utf8') }
@@ -826,7 +890,7 @@ async function exportReview(args: {
   const missingFiles: string[] = []
   const texts = new Map<string, string>()
   const blast = await blastRadiusCheck(input, loaded, state.target.headSha)
-  const runNotes = [...(state.mapReport === null ? [] : [state.mapReport]), ...blast.notes]
+  const runNotes = [seatsLine(state.selection), ...(state.mapReport === null ? [] : [state.mapReport]), ...blast.notes]
   const withExtras = (raw: string): string => appendRunNotes(blast.check === null || countsFromFindings(raw) === null ? raw : withBlastRadiusFinding(raw, blast.check), runNotes)
   const exported = [paths.files.meta, paths.files.patch, paths.files.changed, paths.files.findings, paths.files.review, ...(state.target.since === null ? [] : [paths.files.previousFindings])]
   for (const path of exported) {
@@ -933,6 +997,7 @@ async function exportReview(args: {
     gitignore,
     comment,
     orchestrator: args.orchestrator,
+    seats: { ...args.state.selection, routing: SESSION_ROUTING },
   }
 }
 
