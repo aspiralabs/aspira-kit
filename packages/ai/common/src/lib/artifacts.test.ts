@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { writeArtifacts } from './artifacts'
+import { isPlanPlaceholder, PLAN_EXPORT_PLACEHOLDERS, PLAN_PLACEHOLDER } from './plan'
 
 // The file system is the boundary: every case writes real folders under a temp directory.
 
@@ -72,5 +73,48 @@ describe('writeArtifacts carries the session usage report', () => {
     await writeFile(join(output, 'trace/session-usage.json'), usage)
     await writeFile(join(output, 'notes.md'), 'a person\'s notes\n')
     await expect(writeArtifacts(output, { 'trace/review.json': '{}\n' })).rejects.toThrow('Refusing to replace a directory without trace/review.json')
+  })
+})
+
+// KIT-96: NOM-11's Plan page was only the board's placeholder; pulled into plan.review/plan.reviewed.md with
+// no review record, it made every planner export refuse the directory after the planner's whole run.
+describe('writeArtifacts with placeholders (KIT-96)', () => {
+  const PLAN = { placeholders: PLAN_EXPORT_PLACEHOLDERS }
+
+  it.each([
+    ['the board placeholder', `${PLAN_PLACEHOLDER}\n`],
+    ['the placeholder under a # Plan title', `# Plan\n\n_${PLAN_PLACEHOLDER}_\n`],
+    ['an empty page', ''],
+    ['a whitespace-only page', '  \n\n\t\n'],
+  ])('replaces a pulled Plan page that is %s and has no review record, and keeps it under trace/history', async (_name, text) => {
+    const output = join(root, 'plan.review')
+    await mkdir(output, { recursive: true })
+    await writeFile(join(output, 'plan.reviewed.md'), text)
+    await writeArtifacts(output, { 'plan.reviewed.md': '# Implementation plan\n', 'trace/review.json': '{"status":"ready"}\n' }, undefined, PLAN)
+    expect(await readFile(join(output, 'plan.reviewed.md'), 'utf8')).toBe('# Implementation plan\n')
+    const runs = (await readdir(join(output, 'trace/history'))).filter((name) => name.startsWith('run-'))
+    expect(await readFile(join(output, 'trace/history', runs[0]!, 'plan.reviewed.md'), 'utf8')).toBe(text)
+  })
+
+  it('still refuses a Plan page with real content and no review record, and leaves it as it was', async () => {
+    const output = join(root, 'plan.review')
+    await mkdir(output, { recursive: true })
+    const real = '# Plan\n\n- P1: Add the export script.\n'
+    await writeFile(join(output, 'plan.reviewed.md'), real)
+    await expect(writeArtifacts(output, { 'trace/review.json': '{}\n' }, undefined, PLAN)).rejects.toThrow('Refusing to replace a directory without trace/review.json')
+    expect(await readFile(join(output, 'plan.reviewed.md'), 'utf8')).toBe(real)
+  })
+
+  it('still refuses a placeholder beside a person\'s file, and without the option', async () => {
+    const output = join(root, 'plan.review')
+    await mkdir(output, { recursive: true })
+    await writeFile(join(output, 'plan.reviewed.md'), PLAN_PLACEHOLDER)
+    await expect(writeArtifacts(output, { 'trace/review.json': '{}\n' })).rejects.toThrow('Refusing to replace a directory without trace/review.json')
+    await writeFile(join(output, 'notes.md'), 'a person\'s notes\n')
+    await expect(writeArtifacts(output, { 'trace/review.json': '{}\n' }, undefined, PLAN)).rejects.toThrow('Refusing to replace a directory without trace/review.json')
+  })
+
+  it('tells the placeholder from a plan', () => {
+    expect([isPlanPlaceholder(PLAN_PLACEHOLDER), isPlanPlaceholder('# Plan\n'), isPlanPlaceholder('No plan yet. Draft: add the script.')]).toEqual([true, true, false])
   })
 })

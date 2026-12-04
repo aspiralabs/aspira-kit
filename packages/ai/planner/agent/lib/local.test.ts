@@ -399,3 +399,37 @@ it('T18: with useCodebaseMap on, research and planning carry the brief after the
   // NOVA1.1: the line is the helper's report verbatim, the same words every agent prints.
   expect(analysis.split('\n')).toContain(saved.report)
 }, SLOW)
+
+// KIT-96: NOM-11's ticket had a Plan page that was only the board's placeholder and no review record. The pull
+// put it in plan.review/plan.reviewed.md, and both planner runs ended with no trace/review.json after the whole
+// run: the export refused the directory. A placeholder is replaced; a Plan page with real content is still kept.
+async function plannedOver(existing: string) {
+  const f = await fixture()
+  const snapshot = join(f.dir, 'REQUIRED.md')
+  await writeSnapshot(snapshot)
+  await mkdir(f.outputDir, { recursive: true })
+  await writeFile(join(f.outputDir, 'plan.reviewed.md'), existing)
+  const args = { specPath: f.specPath, repoPath: f.repo, outputDir: f.outputDir, guidelinesPath: snapshot }
+  const research = pending(await runLocal(args, { env: {} }))
+  await writeFile(research.tasks[0]!.output, JSON.stringify({ facts: ['src/items.ts:1 establishes save'], checks: [{ rule: 'REV-001', evidence: 'src/items.ts:1' }], gaps: [], decisions: [] }))
+  const planning = pending(await runLocal(args, { env: {} }))
+  await writeFile(planning.tasks[0]!.output, JSON.stringify(validPlan()))
+  return { f, done: () => runLocal(args, { env: {} }) }
+}
+
+it('KIT-96: writes over a pulled Plan page that is only the empty placeholder and has no review record, and reaches a ready plan', async () => {
+  const placeholder = 'No plan yet. The implementation plan (tasks plus unit and integration test checklists) goes here once the spec is approved.\n'
+  const { f, done } = await plannedOver(placeholder)
+  const result = await done()
+  if (result.pending) throw new Error('expected export')
+  expect(result.status).toBe('ready')
+  expect(await readFile(join(f.outputDir, 'plan.reviewed.md'), 'utf8')).not.toContain('No plan yet')
+  expect(JSON.parse(await readFile(join(f.outputDir, 'trace/review.json'), 'utf8'))).toMatchObject({ status: 'ready' })
+})
+
+it('KIT-96: still refuses to replace a pulled Plan page with real content and no review record', async () => {
+  const real = '# Plan\n\n- P1: Add the export script by hand.\n'
+  const { f, done } = await plannedOver(real)
+  await expect(done()).rejects.toThrow('Refusing to replace a directory without trace/review.json')
+  expect(await readFile(join(f.outputDir, 'plan.reviewed.md'), 'utf8')).toBe(real)
+})

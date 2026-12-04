@@ -7,6 +7,90 @@ import type { GroomDecision, GroomRecord } from './groom-record.ts'
 
 const text = z.string().trim().min(1)
 
+// ---------------------------------------------------------------------------------------------
+// Option matching (KIT-98): a model that rebuilds a decision often names an option by its number or
+// in other words. A name that clearly picks exactly one option resolves to that option's text; one
+// that could be two options, or none, does not resolve, so it is still refused or asked.
+// ---------------------------------------------------------------------------------------------
+
+/** An option's words for comparison: case, quotes, punctuation and spacing aside. */
+const RECOMMENDED_SUFFIX_TEXT = /\s*[_*]?\((?:recommended|recommended, taken by the agent)(?:: .*)?\)[_*]?\s*$/
+const optionWords = (value: string): string => value.replace(RECOMMENDED_SUFFIX_TEXT, '').toLowerCase().replace(/[\u2018\u2019\u201C\u201D'"`]/g, '').replace(/[^a-z0-9]+/g, ' ').trim()
+const STOP_WORDS = new Set(['a', 'an', 'the', 'of', 'to', 'in', 'on', 'for', 'and', 'or', 'as', 'is', 'it', 'its', 'be', 'by', 'at', 'with', 'that', 'this', 'from', 'are', 'was', 'which', 'only', 'just', 'use', 'via'])
+const SYNONYMS: Record<string, string> = { without: 'no', none: 'no', not: 'no', every: 'all', each: 'all', shown: 'show', showing: 'show', shows: 'show', omit: 'drop', omitted: 'drop', leave: 'drop', remove: 'drop', removed: 'drop', exclude: 'drop', excluded: 'drop' }
+const stem = (word: string): string => SYNONYMS[word] ?? (word.length > 4 && word.endsWith('ies') ? `${word.slice(0, -3)}y` : word.length > 3 && word.endsWith('s') && !word.endsWith('ss') ? word.slice(0, -1) : word)
+const tokens = (value: string): Set<string> => new Set(optionWords(value).split(' ').filter((word) => word !== '' && !STOP_WORDS.has(word)).map(stem))
+
+/** How alike two texts' words are (Dice over the content words): 1 the same words, 0 none in common. */
+function similarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let shared = 0
+  for (const word of a) if (b.has(word)) shared += 1
+  return (2 * shared) / (a.size + b.size)
+}
+
+/** The least similarity a paraphrase needs, and how far ahead of the next option it must be, to pick an option. */
+const PARAPHRASE_MIN = 0.6
+const PARAPHRASE_MARGIN = 0.2
+
+/**
+ * The position of the one option `value` names, or -1 (KIT-98). In order: the option's exact text; its
+ * text with case, quotes, punctuation and spacing aside; its number (`2`, `option 2`, `#2`, `O2`, `2.`), or
+ * its letter (`b`, `option B`) when no option is itself a single letter, with any text after it naming the
+ * same option; the one option whose words contain the value's, or are contained in them (at least two words);
+ * and last a paraphrase of at least two content words: the one option whose content words are clearly the most alike. Two options that fit
+ * equally, or none that fits well, give -1: the decision is asked, never guessed.
+ */
+export function resolveOption(options: readonly string[], value: string): number {
+  const exact = options.indexOf(value)
+  if (exact !== -1) return exact
+  const want = optionWords(value)
+  if (want === '') return -1
+  const words = options.map(optionWords)
+  const same = words.flatMap((option, index) => (option === want ? [index] : []))
+  if (same.length === 1) return same[0]!
+  if (same.length > 1) return -1
+  const lettered = !options.some((option) => /^[a-z]$/i.test(option.trim()))
+  const numbered = value.trim().match(/^(?:(?:option|opt|choice|o)\s*[#-]?\s*)?#?(\d+|[a-z])(?:\s*[.):\u2014\u2013-]+\s*|\s*$)([\s\S]*)$/i)
+  if (numbered !== null && (/\d/.test(numbered[1]!) || lettered)) {
+    const key = numbered[1]!.toLowerCase()
+    const index = /\d/.test(key) ? Number(key) - 1 : key.charCodeAt(0) - 97
+    const rest = numbered[2]!.trim()
+    if (index >= 0 && index < options.length) {
+      if (rest === '') return index
+      // A number with text after it: the text must name the same option; one that names another is a contradiction, refused.
+      const named = resolveOption(options, rest)
+      if (named === index) return index
+      if (named !== -1) return -1
+    }
+  }
+  const wanted = tokens(value)
+  if (wanted.size >= 2) {
+    const contains = words.flatMap((option, index) => {
+      const have = tokens(option)
+      const inside = [...wanted].every((word) => have.has(word)) || (have.size >= 2 && [...have].every((word) => wanted.has(word)))
+      return inside ? [index] : []
+    })
+    if (contains.length === 1) return contains[0]!
+    if (contains.length > 1) return -1
+  }
+  // One content word is never a paraphrase: it names an option only by its exact text or its number.
+  if (wanted.size < 2) return -1
+  const scores = options.map((option) => similarity(wanted, tokens(option)))
+  const ranked = scores.map((score, index) => ({ score, index })).sort((a, b) => b.score - a.score)
+  const [best, next] = ranked
+  if (best === undefined || best.score < PARAPHRASE_MIN) return -1
+  if (next !== undefined && best.score - next.score < PARAPHRASE_MARGIN) return -1
+  return best.index
+}
+
+/** The decision with `recommended` as the exact text of the option it names (KIT-98); unchanged when it names none or several. */
+export function withResolvedRecommended<T extends { options: string[]; recommended: string }>(decision: T): T {
+  if (decision.options.includes(decision.recommended)) return decision
+  const index = resolveOption(decision.options, decision.recommended)
+  return index === -1 ? decision : { ...decision, recommended: decision.options[index]! }
+}
+
 /** What an agent must say about every decision it leaves open. */
 export const decisionSchema = z
   .object({
@@ -27,6 +111,8 @@ export const decisionSchema = z
      */
     addsScope: z.boolean().optional(),
   })
+  // KIT-98: a recommended that names one option by number or in other words is that option; anything else is refused.
+  .overwrite(withResolvedRecommended)
   .refine((decision) => decision.options.includes(decision.recommended), { path: ['recommended'], message: 'recommended must be one of the options' })
 export type Decision = z.infer<typeof decisionSchema>
 
@@ -51,7 +137,7 @@ export const normalizeQuestion = (question: string): string => question.toLowerC
 
 /** The recommended note after an option, as written (`_(…)_`), as Notion hands it back (`*(…)*`), or as a
  * session copies it out of Notion, plain and maybe without the reasoning (`(recommended)`, KIT-79). */
-export const RECOMMENDED_SUFFIX = /\s*[_*]?\((?:recommended|recommended, taken by the agent)(?:: .*)?\)[_*]?\s*$/
+export const RECOMMENDED_SUFFIX = RECOMMENDED_SUFFIX_TEXT
 
 /** The rule every downstream prompt quotes for a spec that carries the groomed `## Decisions`. Its carve-out keeps a
  * groomed answer from waiving a MUST guideline rule (review finding IRIS1.1). */
@@ -126,11 +212,15 @@ export function applyAnswers<T extends GroomedRecord>(decisions: readonly T[], a
   const byQuestion = new Map(answers.map((answer) => [normalizeQuestion(answer.question), answer]))
   return decisions.map((decision) => {
     const found = byQuestion.get(normalizeQuestion(decision.question))
+    if (found === undefined) return decision
+    // KIT-98: the tick names its option by its words; a rebuilt record that words the option differently keeps it.
+    const index = resolveOption(decision.options, found.answer)
+    const answer = index === -1 ? found.answer : decision.options[index]!
     if (decision.decidedBy === 'open') {
-      if (found === undefined || found.takenByAgent === true) return decision
-      return { ...decision, decidedBy: 'author' as const, answer: found.answer }
+      if (found.takenByAgent === true) return decision
+      return { ...decision, decidedBy: 'author' as const, answer }
     }
-    if (decision.decidedBy === 'agent' && found !== undefined && found.answer !== decision.answer) return { ...decision, decidedBy: 'author' as const, answer: found.answer }
+    if (decision.decidedBy === 'agent' && answer !== decision.answer) return { ...decision, decidedBy: 'author' as const, answer }
     return decision
   })
 }
@@ -205,7 +295,7 @@ export function compareIds(a: string, b: string): number {
 }
 
 /** The option of a decision a text names, compared as questions are: by words, not punctuation. */
-const optionIndex = (options: readonly string[], text: string): number => options.findIndex((option) => normalizeQuestion(option) === normalizeQuestion(text))
+const optionIndex = (options: readonly string[], text: string): number => resolveOption(options, text)
 
 /** The two extra choices a groomer round offers under `statusFlow: false` (KIT-68), as the chat answer names them. */
 export const FOLLOW_UP_CHOICES = ['needs follow-up, blocks the build', 'needs follow-up, build may go on'] as const
@@ -221,7 +311,7 @@ export function applyAnswersById<T extends GroomDecision>(decisions: readonly T[
     if (decision.decidedBy === 'agent') {
       if (twoTicks.includes(decision.id)) return { ...decision, flag: 'twoTicks' as const }
       const answer = byId.get(decision.id)
-      if (answer === undefined || normalizeQuestion(answer) === normalizeQuestion(decision.recommended)) return decision
+      if (answer === undefined || normalizeQuestion(answer) === normalizeQuestion(decision.recommended) || optionIndex(decision.options, answer) === decision.options.indexOf(decision.recommended)) return decision
       const { flag: _flag, ...rest } = decision
       const index = optionIndex(decision.options, answer)
       return { ...rest, decidedBy: 'author' as const, answer: index === -1 ? answer : decision.options[index]! } as T

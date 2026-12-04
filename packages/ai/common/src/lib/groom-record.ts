@@ -6,7 +6,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { compareIds, normalizeQuestion, parseDecisionsList, readGroomPage, RECOMMENDED_SUFFIX } from './decisions.ts'
+import { compareIds, normalizeQuestion, parseDecisionsList, readGroomPage, RECOMMENDED_SUFFIX, withResolvedRecommended } from './decisions.ts'
 import { LENSES } from './lenses.ts'
 import { allowedPath } from './repository.ts'
 import { readRunStatus, REASON_CODES, type ReasonCode, type RunStatus } from './run-status.ts'
@@ -86,11 +86,13 @@ const checkDecision = (decision: DecisionFields | (Omit<DecisionFields, 'decided
 }
 
 /** What a round may ask: open, author or agent decisions only (the round model's JSON schema stays as it was). */
-export const groomDecisionSchema = groomDecisionFields.superRefine(checkDecision)
+export const groomDecisionSchema = groomDecisionFields.overwrite(withResolvedRecommended).superRefine(checkDecision)
 
 /** A decision as groom.json records it: also 'follow-up' (statusFlow false), a question left for later that blocks the build or lets it go on. Not the Q<n>.<m> follow-up question. */
 const recordDecisionSchema = groomDecisionFields
   .extend({ decidedBy: z.enum(['open', 'author', 'agent', 'follow-up']), followUp: z.enum(['blocks', 'may-go-on']).optional() })
+  // KIT-98: a recommended that names one option in other words is that option.
+  .overwrite(withResolvedRecommended)
   .superRefine(checkDecision)
 export type GroomDecision = z.infer<typeof recordDecisionSchema>
 
@@ -225,6 +227,13 @@ export function seedFromIdeaDecisions(ideaMarkdown: string): GroomDecision[] {
   )
 }
 
+/**
+ * The only headings an Idea summary holds, in order (KIT-94): the driver's own shape check and
+ * validateIdeaSummary read this one list, so neither can refuse a heading the other requires.
+ * `### Follow-ups` is there only when groom.json records a follow-up.
+ */
+export const IDEA_SUMMARY_HEADINGS = ['### Decisions', '### Follow-ups', '### Terms'] as const
+
 export type IdeaSummaryCheck = { ok: true } | { ok: false; reason: string }
 
 /**
@@ -236,10 +245,11 @@ export function validateIdeaSummary(summary: string, record: GroomRecord): IdeaS
   const lines = summary.split('\n').filter((line) => line.trim() !== '')
   const refuse = (reason: string): IdeaSummaryCheck => ({ ok: false, reason })
   if (!(lines[0] ?? '').startsWith(GROOMER_MARKER_PREFIX)) return refuse(`the summary must open with the marker paragraph "${GROOMER_MARKER_PREFIX}<date>"`)
-  if (lines[1] !== '### Decisions') return refuse(`unexpected block after the marker: ${lines[1] ?? '(nothing)'}`)
-  const terms = lines.indexOf('### Terms')
+  const [DECISIONS, FOLLOW_UPS, TERMS] = IDEA_SUMMARY_HEADINGS
+  if (lines[1] !== DECISIONS) return refuse(`unexpected block after the marker: ${lines[1] ?? '(nothing)'}`)
+  const terms = lines.indexOf(TERMS)
   if (terms === -1) return refuse('the summary has no ### Terms heading')
-  const followUpsAt = lines.indexOf('### Follow-ups')
+  const followUpsAt = lines.indexOf(FOLLOW_UPS)
   if (followUpsAt > terms) return refuse('### Follow-ups must come before ### Terms')
   const decisionLines = lines.slice(2, followUpsAt === -1 ? terms : followUpsAt)
   // A Confirm confirms every decided question: the author's answers and the ones taken as recommended (KIT-25). An open one is not a decision, nor is a follow-up (KIT-68).

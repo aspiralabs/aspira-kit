@@ -22,9 +22,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderGroomPage } from '@aspiralabs/ai/common/lib/decisions'
-import { writeGroomRecord } from '@aspiralabs/ai/common/lib/groom-record'
+import { IDEA_SUMMARY_HEADINGS, writeGroomRecord } from '@aspiralabs/ai/common/lib/groom-record'
 import { renderTicketMd } from '@aspiralabs/ai/common/lib/ticket'
-import { runLocal } from './local.ts'
+import { runLocal, summaryHeadingProblem } from './local.ts'
 
 // The --local driver never calls Notion; an empty token makes sure no path through it can.
 beforeEach(() => {
@@ -361,5 +361,13 @@ describe('the codebase map opt-in (KIT-70, F17)', () => {
     expect(on.observed).toBe(absent.observed)
     expect(JSON.parse(on.observed).files.length).toBeGreaterThan(0)
     for (const { repo } of [on, absent]) expect((await filesUnder(repo)).filter((file) => file.includes('.codebase-map'))).toEqual([])
+  })
+})
+
+describe('summaryHeadingProblem (KIT-94)', () => {
+  it('allows every heading validateIdeaSummary reads, ### Follow-ups included, and still refuses any other', () => {
+    expect(IDEA_SUMMARY_HEADINGS).toContain('### Follow-ups')
+    expect(summaryHeadingProblem('Groomed with /aspira-groomer on 2026-10-11\n\n### Decisions\n\n### Follow-ups\n\n### Terms\n')).toBeNull()
+    expect(summaryHeadingProblem('### Decisions\n\n## Problem\n')).toContain('unexpected heading "## Problem"')
   })
 })

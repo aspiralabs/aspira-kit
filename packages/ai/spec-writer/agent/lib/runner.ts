@@ -74,7 +74,7 @@ export async function prepareWrite(input: RunInput, signal: AbortSignal) {
   if (/TRUNCATED by the Notion API/i.test(guidelines)) throw new Error('Required guidelines snapshot is truncated')
   const uiRequired = input.uiRequired ?? uiPattern.test(mode === 'write' ? idea : (spec ?? ''))
   const areas = mode === 'write' ? exploreAreas(idea, repo.files.keys()) : []
-  return { dir, mode, idea, spec, guidelines, repo, uiRequired, answers, takeRecommended: input.takeRecommended ?? false, areas, packet, size: input.size, fullReview: input.fullReview ?? false }
+  return { dir, mode, idea, spec, guidelines, repo, uiRequired, uiInferred: input.uiRequired === undefined, answers, takeRecommended: input.takeRecommended ?? false, areas, packet, size: input.size, fullReview: input.fullReview ?? false }
 }
 export type Prepared = Awaited<ReturnType<typeof prepareWrite>>
 
@@ -132,7 +132,7 @@ export function writeFiles(result: WriteResult, { idea, spec, guidelines, mode }
   const { exploration, draft, review } = result
   const files: Record<string, string> = {
     'trace/guidelines.md': guidelines,
-    'trace/checks.md': `# Checks\n\nStatus: ${result.status}\n\n${tierLine(result.sizeTier)}\n\n${list(result.problems)}\n\n## Skipped / Follow-ups\n\n${list([...result.movedFeatures.map((moved) => `${moved.id} (${moved.reason === 'cap' ? 'over the tier cap' : 'not traced to the idea'}): ${moved.description}`), ...result.followUps.map((decision) => `${decision.id} (adds scope, not taken): ${decision.question}`)])}\n\n## Evidence gaps left open\n\n${list((review?.openGaps ?? []).map((gap) => `${gap.id} (${gap.source}): ${gap.text}`))}\n\n${mode === 'write' ? `## Draft contract\n\n${draft ? list(result.draftContract) : 'No draft.'}\n\n` : ''}${review?.reviews.map((r) => `## ${r.phase}\n\n${r.output.checks.map((c) => `- ${c.rule}: ${c.evidence}`).join('\n')}`).join('\n\n') ?? ''}`,
+    'trace/checks.md': `# Checks\n\nStatus: ${result.status}\n\n${tierLine(result.sizeTier)}\n\n${result.ui && !result.ui.required ? `UI evidence: ${result.ui.reason}\n\n` : ''}${list(result.problems)}\n\n## Skipped / Follow-ups\n\n${list([...result.movedFeatures.map((moved) => `${moved.id} (${moved.reason === 'cap' ? 'over the tier cap' : 'not traced to the idea'}): ${moved.description}`), ...result.followUps.map((decision) => `${decision.id} (adds scope, not taken): ${decision.question}`)])}\n\n## Evidence gaps left open\n\n${list((review?.openGaps ?? []).map((gap) => `${gap.id} (${gap.source}): ${gap.text}`))}\n\n${mode === 'write' ? `## Draft contract\n\n${draft ? list(result.draftContract) : 'No draft.'}\n\n` : ''}${review?.reviews.map((r) => `## ${r.phase}\n\n${r.output.checks.map((c) => `- ${c.rule}: ${c.evidence}`).join('\n')}`).join('\n\n') ?? ''}`,
     // The review half renders through the spec reviewer's own code: sorted findings, checkbox decisions.
     'trace/findings.md': review ? renderFindings(review.findings, review.synthesis, review.gaps) : '# Findings\n\nNo review findings: the review did not run.\n',
     'trace/decisions.md': renderDecisionsFile(result.status, result.authorDecisions, review?.synthesis ?? null),
@@ -193,8 +193,9 @@ export async function runWrite(input: RunInput, options: { signal?: AbortSignal;
     return reviewCall(request)
   })
   try {
-    const result = await writePipeline({ idea, guidelines, context: writeContext(prepared, JSON.stringify(catalog)), uiRequired, answers, areas: prepared.areas, ...tierInput(prepared), compact: compactSources(prepared, JSON.stringify(catalog), 'trace/guidelines.md (the read_guideline tool reads its pages)'), ...(spec === undefined ? {} : { spec }) }, call, options)
-    const uiReviewed = result.review !== null && (uiRequired || uiPattern.test(result.draft?.spec ?? spec ?? ''))
+    const result = await writePipeline({ idea, guidelines, context: writeContext(prepared, JSON.stringify(catalog)), uiRequired, uiInferred: prepared.uiInferred, answers, areas: prepared.areas, ...tierInput(prepared), compact: compactSources(prepared, JSON.stringify(catalog), 'trace/guidelines.md (the read_guideline tool reads its pages)'), ...(spec === undefined ? {} : { spec }) }, call, options)
+    // KIT-95: the same applicability the review used; a spec with no UI file in its touched paths records the check as not applicable.
+    const uiReviewed = result.review !== null && result.ui?.required === true
     // A successful catalog listing is the requirement (KIT-35): a catalog with nothing in it has nothing to get_component.
     if (uiReviewed && !mcp.reads.some((read) => read.ok && read.tool.endsWith('__list_components'))) {
       result.problems.push('UI work requires a successful list_components MCP read')

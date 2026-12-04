@@ -195,3 +195,42 @@ it('lists every decided question in the Idea summary prompt input, the agent-tak
   const prompt = await readFile(summary.task.prompt, 'utf8')
   expect(prompt).toContain('(Q1, Q2)')
 })
+
+it('with --autonomous, a scope-adding question recorded as a may-go-on follow-up under ### Follow-ups passes both summary checks, writes groom.json and ends ready (KIT-94)', async () => {
+  const ws = await workspace()
+  await writeJson(roundFile(ws.folder, 1), {
+    round: 1,
+    searched: ['cart limit'],
+    facts: [{ path: 'src/cart.ts', line: 1 }],
+    questions: [question('Q1', 'problem'), { ...question('Q2', 'constraints'), addsScope: true }],
+    branches: SEEDED.map((id) => (id === 'problem' || id === 'constraints' ? { id, state: 'visited' } : { id, state: 'closed', reason: 'nothing to decide: out of scope' })),
+  })
+  const autonomous: LocalInput = { ...ws.input, autonomous: true }
+  expect(await runLocal(autonomous, deps)).toMatchObject({ stage: 'summary' })
+  const q1 = question('Q1', 'problem')
+  const q2 = question('Q2', 'constraints')
+  // The summary the groomer's own prompt asks for: ### Decisions, then ### Follow-ups, then ### Terms.
+  await writeText(join(ws.folder, 'groom', 'idea-summary.md'), [
+    'Groomed with /aspira-groomer on 2026-10-11',
+    '',
+    '### Decisions',
+    '',
+    `- **Q1 — ${q1.question}** Answer: A. Why: ${q1.reasoning}.`,
+    '',
+    '### Follow-ups',
+    '',
+    `- **Q2 — ${q2.question}** Follow-up: build may go on.`,
+    '',
+    '### Terms',
+    '',
+    'None introduced.',
+    '',
+  ].join('\n'))
+  // Before KIT-94 this call threw: unexpected heading "### Follow-ups".
+  expect(await runLocal(autonomous, deps)).toMatchObject({ stage: 'board' })
+  await writeText(pageFile(ws.folder, 1), firstPage)
+  expect(await runLocal(autonomous, deps)).toMatchObject({ stage: 'board', runStatus: 'ready' })
+  const record = await readGroomRecord(ws.folder)
+  expect(record?.status).toBe('ready')
+  expect(record?.decisions.find((decision) => decision.id === 'Q2')).toMatchObject({ decidedBy: 'follow-up', followUp: 'may-go-on' })
+})

@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { mapBriefForRun } from '@aspiralabs/ai/common/lib/codebase-map-run'
 import { writeArtifacts } from '@aspiralabs/ai/common/lib/artifacts'
+import { PLAN_EXPORT_PLACEHOLDERS } from '@aspiralabs/ai/common/lib/plan'
 import type { DecisionRecord } from '@aspiralabs/ai/common/lib/decisions'
 import type { SessionModel } from '@aspiralabs/ai/common/lib/session-model'
 import { taskModel, type Effort } from '@aspiralabs/ai/common/lib/model-config'
@@ -434,7 +435,8 @@ async function exportPlan(args: { input: LocalInput; prepared: PreparedPlan; pro
     'run-analysis.md': analysis,
     'trace/review.json': JSON.stringify({ mode: 'local', sizeTier: sized, status, problems, openGaps, decisions, input, repoCommit: prepared.repo.commit, repoDirty: prepared.repo.dirty, reviewFacts: { included: facts.included, reason: facts.reason }, models: { all: 'Claude Code session subagents' }, phases: calls.map((call) => ({ phase: call.phase, error: call.error ?? null })), mcpReads: reads, knowledge: { source: knowledge.source, fingerprint: knowledge.fingerprint }, startedAt: state.startedAt, totalMs }, null, 2),
   }
-  await writeArtifacts(prepared.dir, files)
+  // KIT-96: a pulled Plan page that holds only the board's placeholder (or nothing) is replaced, never a reason to refuse the export.
+  await writeArtifacts(prepared.dir, files, undefined, { placeholders: PLAN_EXPORT_PLACEHOLDERS })
   // Every prompt and output is now in trace/calls.json, and the knowledge in trace/knowledge/.
   await rm(work, { recursive: true, force: true })
   return { pending: false, status, dir: prepared.dir, problems, openGaps, decisions, totalMs }

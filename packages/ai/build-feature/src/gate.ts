@@ -50,18 +50,37 @@ export function configuredGate(repo: string, gates: readonly ConfiguredGate[] | 
   return { commands: entries.map((gate) => gate.command.trim()), cwds, cwd: cwds[0]!, source: 'aspira.json gates' }
 }
 
-const resultSchema = z.object({ command: z.string().min(1), exitCode: z.number().int(), output: z.string().default('') })
+/**
+ * One command's result. `notRun` (KIT-97): the command could not run in this environment (a missing optional
+ * dependency in node_modules, a tool not installed), with the reason; distinct from a pass and from a failure.
+ */
+const resultSchema = z.object({ command: z.string().min(1), exitCode: z.number().int(), output: z.string().default(''), notRun: z.string().trim().min(1).optional() })
+
+/**
+ * What an environment that cannot run a command prints (KIT-97): a module, package or program that is not
+ * there. A `notRun` result whose output shows none of it is read as the failure it reports.
+ */
+const ENVIRONMENT_FAILURE = /cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|command not found|not found in PATH|is not installed|no such file or directory.*node_modules|missing (?:optional |peer )?dependenc|could not resolve (?:import|module|dependency)|failed to resolve import|ENOENT[^\n]*(?:spawn|node_modules)/i
+
+/** A result the session marked not run, when its output shows the environment, not the code, stopped it (KIT-97). */
+export const notRunResult = (result: { exitCode: number; output: string; notRun?: string | undefined }): boolean => result.notRun !== undefined && result.exitCode !== 0 && ENVIRONMENT_FAILURE.test(result.output)
+
+/** The line that names the checks a complete checkout must repeat (KIT-97). */
+export const repeatLine = (commands: readonly string[]): string => `Project gate: ${commands.map((command) => `\`${command}\``).join(', ')} could not run in this environment (not run); repeat ${commands.length === 1 ? 'it' : 'them'} in a complete checkout before merging.`
 const answerSchema = z.object({ nonce: z.string(), results: z.array(resultSchema) })
 
 export const gateRecordSchema = z.object({
   /** The build this record belongs to (buildKey). */
   key: z.string(),
+  /** passed: every command passed, or (KIT-97) passed except the ones in notRun, which could not run here. */
   status: z.enum(['passed', 'failed', 'none']),
   source: z.string().nullable(),
   commands: z.array(z.string()),
   results: z.array(resultSchema),
   /** Tracked paths already changed when the gate finished, before the analyzer ran. */
   dirtyBefore: z.array(z.string()),
+  /** KIT-97: the commands that could not run in this environment, with why; a complete checkout must repeat them. */
+  notRun: z.array(z.object({ command: z.string(), reason: z.string() })).default([]),
 })
 export type GateRecord = z.infer<typeof gateRecordSchema>
 
@@ -81,11 +100,14 @@ export function gateSummaryLines(state: { phases?: Record<string, unknown> }): s
   const review = reviewed.success ? [`Changed gate scripts run on the human's "run" answer (cloud mode): ${reviewed.data.names.join(', ')}.`] : []
   if (record === null) return review
   if (record.status === 'none') return [...review, `Project gate: ${NO_GATE}; the run went on to static analysis.`]
-  const lines = [...review, `Project gate (${record.source ?? 'unknown source'}): ${record.status}.`]
+  const notRun = new Map(record.notRun.map((entry) => [entry.command, entry.reason]))
+  const lines = [...review, `Project gate (${record.source ?? 'unknown source'}): ${record.status}${notRun.size > 0 ? `, ${notRun.size} not run` : ''}.`]
   for (const command of record.commands) {
     const result = record.results.find((candidate) => candidate.command === command)
-    lines.push(`- \`${command}\`: ${result === undefined ? 'not run' : `exit ${result.exitCode}`}`)
+    const reason = notRun.get(command)
+    lines.push(`- \`${command}\`: ${reason !== undefined ? `not run (${reason}); repeat in a complete checkout` : result === undefined ? 'not run' : `exit ${result.exitCode}`}`)
   }
+  if (notRun.size > 0) lines.push(repeatLine([...notRun.keys()]))
   return lines
 }
 
@@ -362,11 +384,14 @@ async function databaseExports(repo: string, app: string): Promise<string> {
 export async function gateStage(context: PhaseContext, state: RunState, buildOf?: string): Promise<PhaseResult> {
   const key = buildOf ?? (await buildKey(context.folder, state))
   const recorded = gateRecordOf(state)
-  if (recorded !== null && recorded.key === key && recorded.status !== 'failed') return { kind: 'done', state }
+  if (recorded !== null && recorded.key === key && recorded.status !== 'failed') {
+    // KIT-97: every pass through the gate names the checks a complete checkout must repeat, so the end of the run says it.
+    return recorded.notRun.length > 0 ? { kind: 'done', state, note: repeatLine(recorded.notRun.map((entry) => entry.command)) } : { kind: 'done', state }
+  }
   const app = context.aspira.app ?? '.'
   const gate = await findGate(context.repo, app, context.aspira.gates)
   if (gate === null) {
-    const record: GateRecord = { key, status: 'none', source: null, commands: [], results: [], dirtyBefore: await dirtyTracked(context) }
+    const record: GateRecord = { key, status: 'none', source: null, commands: [], results: [], dirtyBefore: await dirtyTracked(context), notRun: [] }
     return { kind: 'done', state: withRecord(state, record) }
   }
   if (context.mode === 'cloud') {
@@ -386,7 +411,7 @@ export async function gateStage(context: PhaseContext, state: RunState, buildOf?
       cwd: gate.cwd,
       cwds: gate.cwds,
       source: gate.source,
-      instructions: `Run each line of "run", in order and exactly as written, in the directory at the same index in "cwds" (${[...new Set(gate.cwds)].join(', ')}): each is the command at the same index in "commands" (the project gate ${gate.source} names) with every credential in "unset" removed from its environment, so project code never runs with this session's credentials. Change nothing to make them pass. Write {"nonce", "results": [{"command", "exitCode", "output"}]} to the output file, one result per command you ran, "command" being its "commands" entry, with output the last 40 lines it printed. Stop at the first command that fails.`,
+      instructions: `Run each line of "run", in order and exactly as written, in the directory at the same index in "cwds" (${[...new Set(gate.cwds)].join(', ')}): each is the command at the same index in "commands" (the project gate ${gate.source} names) with every credential in "unset" removed from its environment, so project code never runs with this session's credentials. Change nothing to make them pass. Write {"nonce", "results": [{"command", "exitCode", "output"}]} to the output file, one result per command you ran, "command" being its "commands" entry, with output the last 40 lines it printed. Stop at the first command that fails. One exception (KIT-97): a command that cannot run in this environment, not because of the code (a module or package missing from node_modules, a tool not installed), is not a failure: add "notRun": "<the reason, in one sentence>" to its result, keep its exit code and output, and go on to the next command. A test, type or lint error in the code is a failure, never notRun.`,
     },
     data: { key, commands: gate.commands, source: gate.source },
   }
@@ -403,8 +428,12 @@ async function acceptGate(context: PhaseContext, state: RunState, pending: Pendi
     return { kind: 'stop', state, message, failure: { action: 'gate', message } }
   }
   const results = parsed.data.results.filter((result) => commands.includes(result.command)).map((result) => ({ ...result, output: tail(result.output) }))
-  const record = (status: GateRecord['status'], dirtyBefore: string[]): GateRecord => ({ key, status, source, commands, results, dirtyBefore })
-  const failed = results.find((result) => result.exitCode !== 0)
+  // KIT-97: a command the environment could not run is recorded as not run, not failed; one marked so without
+  // the environment's evidence in its output stays the failure it reports.
+  const notRun = results.filter((result) => notRunResult(result)).map((result) => ({ command: result.command, reason: result.notRun! }))
+  const skipped = new Set(notRun.map((entry) => entry.command))
+  const record = (status: GateRecord['status'], dirtyBefore: string[]): GateRecord => ({ key, status, source, commands, results, dirtyBefore, notRun })
+  const failed = results.find((result) => result.exitCode !== 0 && !skipped.has(result.command))
   if (failed !== undefined) {
     const message = `the project gate failed: \`${failed.command}\` exited ${failed.exitCode}, so the run stops before static analysis and the PR`
     return { kind: 'stop', state: withRecord(state, record('failed', [])), message, failure: { action: 'gate', command: failed.command, exitCode: failed.exitCode, output: failed.output, message } }
@@ -414,7 +443,13 @@ async function acceptGate(context: PhaseContext, state: RunState, pending: Pendi
     const message = `the project gate answer has no result for ${missing.map((command) => `\`${command}\``).join(', ')}, so the gate did not pass`
     return { kind: 'stop', state: withRecord(state, record('failed', [])), message, failure: { action: 'gate', command: missing[0]!, message } }
   }
-  return { kind: 'done', state: withRecord(state, record('passed', await dirtyTracked(context))) }
+  if (notRun.length > 0 && notRun.length === commands.length) {
+    const message = `the project gate could not run here: ${notRun.map((entry) => `\`${entry.command}\` (${entry.reason})`).join(', ')} not run, so nothing was checked and the run stops before static analysis and the PR`
+    return { kind: 'stop', state: withRecord(state, record('failed', [])), message, failure: { action: 'gate', command: notRun[0]!.command, message } }
+  }
+  const passed = withRecord(state, record('passed', await dirtyTracked(context)))
+  // The rest of the gate is green: the run goes on, and the end of the run names what a complete checkout must repeat.
+  return notRun.length > 0 ? { kind: 'done', state: passed, note: repeatLine(notRun.map((entry) => entry.command)) } : { kind: 'done', state: passed }
 }
 
 /** The driver's gate phase (PHASE_MODULES.gate). */

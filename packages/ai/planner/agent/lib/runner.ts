@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { generateText, stepCountIs, tool, type ModelMessage, type ToolSet } from 'ai'
 import { gateway, structuredWithTools } from '@aspiralabs/ai/common/lib/gateway'
 import { writeArtifacts } from '@aspiralabs/ai/common/lib/artifacts'
+import { PLAN_EXPORT_PLACEHOLDERS } from '@aspiralabs/ai/common/lib/plan'
 import { approvalOf } from '@aspiralabs/ai/common/lib/author-approval'
 import { openDecisions } from '@aspiralabs/ai/common/lib/decisions'
 import { connectReadTools } from '@aspiralabs/ai/common/lib/mcp'
@@ -663,7 +664,7 @@ export async function runPlan(input: PlanInput, options: { signal?: AbortSignal;
           : (problems[0] ?? null)
       const reasonCode = null
       return { 'run-analysis.md': `${analysis.markdown}\n\n${tierLine(sized)}\n\n${mapReport}\n`, 'trace/review.json': JSON.stringify({ status: runStatus, sizeTier: sized, reason, reasonCode, problems, openGaps, decisions, input, repoCommit: repo.commit, repoDirty: repo.dirty, codebaseMap: mapReport, reviewFacts: { included: facts.included, reason: facts.reason }, models, phases: trace.phases, mcp: mcp.sources, mcpReads: mcp.reads, prepareMs, reviewMs, exportMs, totalMs, reportedCostUsd }, null, 2) }
-    })
+    }, { placeholders: PLAN_EXPORT_PLACEHOLDERS })
     return { status, dir, problems, openGaps, decisions, prepareMs, reviewMs, totalMs, reportedCostUsd, sizeTier: tier }
   } finally { await mcp.close() }
 }

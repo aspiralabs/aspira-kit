@@ -1,8 +1,13 @@
 import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
-/** What proves a directory is one this helper wrote: the report file it holds (default `trace/review.json`; the groomer passes `trace/groom.json`). */
-export type ArtifactOptions = { marker?: string }
+/**
+ * What proves a directory is one this helper wrote: the report file it holds (default `trace/review.json`; the groomer passes `trace/groom.json`).
+ * `placeholders` (KIT-96): files a pull may have put there that hold nothing a person wrote (an empty page, the
+ * board's "No plan yet." placeholder), each with the test that tells; like a carried file, one that passes it is
+ * never a reason to refuse the directory, and the previous directory is still kept under trace/history.
+ */
+export type ArtifactOptions = { marker?: string; placeholders?: Record<string, (text: string) => boolean> }
 
 /**
  * Files a --local session writes into the export directory before the call that exports (the session
@@ -11,10 +16,17 @@ export type ArtifactOptions = { marker?: string }
  */
 export const CARRIED_FILES = ['trace/session-usage.json']
 
-/** True when every file under `dir` is a carried file: the session's own, not a person's. */
-async function onlyCarried(dir: string): Promise<boolean> {
+/** True when every file under `dir` is a carried file or a placeholder: the session's own or a pulled empty page, not a person's. */
+async function onlyCarried(dir: string, placeholders: Record<string, (text: string) => boolean> = {}): Promise<boolean> {
   const entries = await readdir(dir, { recursive: true, withFileTypes: true })
-  return entries.every((entry) => entry.isDirectory() || CARRIED_FILES.includes(relative(dir, join(entry.parentPath, entry.name))))
+  for (const entry of entries) {
+    if (entry.isDirectory()) continue
+    const name = relative(dir, join(entry.parentPath, entry.name))
+    if (CARRIED_FILES.includes(name)) continue
+    const placeholder = placeholders[name]
+    if (placeholder === undefined || !placeholder(await readFile(join(dir, name), 'utf8'))) return false
+  }
+  return true
 }
 
 /** Publish a complete report directory; keep the last report if writing fails. */
@@ -37,7 +49,7 @@ export async function writeArtifacts(outputDir: string, files: Record<string, st
     if (existing) {
       if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error(`Output is not a review directory: ${dir}`)
       const report = await readFile(resolve(dir, marker), 'utf8').catch(() => readFile(resolve(dir, basename(marker)), 'utf8').catch(() => ''))
-      if (!report && !(await onlyCarried(dir))) throw new Error(`Refusing to replace a directory without ${marker}: ${dir}`)
+      if (!report && !(await onlyCarried(dir, options.placeholders))) throw new Error(`Refusing to replace a directory without ${marker}: ${dir}`)
     }
     staging = await mkdtemp(resolve(dirname(dir), `.${basename(dir)}-`))
     async function write(batch: Record<string, string>) {

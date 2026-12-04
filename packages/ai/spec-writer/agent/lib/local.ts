@@ -226,7 +226,7 @@ export async function runLocal(input: LocalInput, deps: LocalDeps = {}) {
   const sessionContext = writeContext(local, 'not preloaded in --local mode; the explore and ui phases read it through the aspiralabs-ui MCP in the session')
   const fallback = loaded.size ? {} : { instructions: { full: repo.instructions, filtered: (terms: readonly string[]) => sessionInstructions(repo.files, loaded, [...pathTerms(terms.filter((term) => term.includes('/'))), ...terms.filter((term) => !term.includes('/')), ...glossaryTerms(idea)]) } }
   const compact = { ...compactSources(local, catalog, knowledge.requiredFile), lean: true, ...fallback }
-  const result = await writePipeline({ idea, guidelines, context: map?.text ? `${sessionContext}\n\n${map.text}` : sessionContext, uiRequired, answers, areas: prepared.areas, ...tierInput(prepared), compact: map?.text ? { ...compact, readContext: `${compact.readContext}\n\n${map.text}` } : compact, ...(mapBrief ? { mapBrief } : {}), ...(spec === undefined ? {} : { spec }) }, call)
+  const result = await writePipeline({ idea, guidelines, context: map?.text ? `${sessionContext}\n\n${map.text}` : sessionContext, uiRequired, uiInferred: prepared.uiInferred, answers, areas: prepared.areas, ...tierInput(prepared), compact: map?.text ? { ...compact, readContext: `${compact.readContext}\n\n${map.text}` } : compact, ...(mapBrief ? { mapBrief } : {}), ...(spec === undefined ? {} : { spec }) }, call)
   if (tasks.length) {
     // Explore tasks share one order and are pushed as their prompt writes finish, so they tie-break by area (the areas are sorted).
     tasks.sort((a, b) => orderOf(a.phase) - orderOf(b.phase) || a.phase.localeCompare(b.phase))

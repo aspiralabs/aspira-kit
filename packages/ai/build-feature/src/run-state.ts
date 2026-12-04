@@ -76,6 +76,8 @@ export const usageSchema = z
     subagents: z.array(subagentUsageSchema).optional(),
     phases: z.array(phaseUsageSchema).optional(),
     gap: z.enum(GAPS).optional(),
+    /** KIT-93: the step's own total equals the sum of its subagents' totals, so it is the seats counted again; the telemetry counts the seats once. */
+    doubleCounted: z.boolean().optional(),
   })
   .nullable()
 export type Usage = z.infer<typeof usageSchema>
