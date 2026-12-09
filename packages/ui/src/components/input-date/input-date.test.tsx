@@ -1,6 +1,6 @@
 /// <reference types="@testing-library/jest-dom" />
 import * as React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, configure, fireEvent, getConfig, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -497,6 +497,193 @@ describe('InputDate', () => {
             );
             expect(loopErrors).toHaveLength(0);
             consoleError.mockRestore();
+        });
+    });
+
+    describe('fast typing', () => {
+        // In a browser React renders the state a keystroke sets in a later task, so the next
+        // keystroke (under ~30 ms with Playwright's type() or a fast typist) can reach the mask
+        // first. testing-library wraps every event in act(), which renders and runs effects before
+        // the next event and hides that. These tests switch act off while typing so React schedules
+        // work the way a browser does.
+        const typeWithoutAct = async (run: () => Promise<void>) => {
+            const g = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+            const { eventWrapper, asyncWrapper } = getConfig();
+            // testing-library's asyncWrapper also ends on a setTimeout(0), which a fake clock
+            // never fires.
+            configure({ eventWrapper: (cb) => cb(), asyncWrapper: (cb) => cb() });
+            g.IS_REACT_ACT_ENVIRONMENT = false;
+            try {
+                await run();
+            } finally {
+                g.IS_REACT_ACT_ENVIRONMENT = true;
+                configure({ eventWrapper, asyncWrapper });
+            }
+        };
+        // Let React and an asynchronous parent finish.
+        const settle = () => act(() => new Promise<void>((r) => setTimeout(r, 50)));
+
+        type Save = 'sync' | 'timeout' | 'transition';
+
+        // A parent whose `value` lags the emitted date, the way a server action and a refresh do.
+        function SavingParent({
+            initial,
+            save,
+            onChange,
+        }: {
+            initial?: Date;
+            save: Save;
+            onChange: (d: Date | undefined) => void;
+        }) {
+            const [value, setValue] = React.useState<Date | undefined>(initial);
+            const [, startTransition] = React.useTransition();
+            const store = (d: Date | undefined) => {
+                onChange(d);
+                if (save === 'sync') setValue(d);
+                if (save === 'timeout') setTimeout(() => setValue(d), 5);
+                if (save === 'transition') {
+                    startTransition(async () => {
+                        await new Promise((r) => setTimeout(r, 5));
+                        startTransition(() => setValue(d));
+                    });
+                }
+            };
+            return (
+                <>
+                    <InputDate label="Follow up" value={value} onChange={store} />
+                    <output data-testid="parent-value">{value?.toDateString() ?? 'none'}</output>
+                </>
+            );
+        }
+
+        let consoleError: ReturnType<typeof vi.spyOn>;
+        let commits = 0;
+        beforeEach(() => {
+            consoleError = vi.spyOn(console, 'error');
+            commits = 0;
+        });
+        afterEach(() => {
+            consoleError.mockRestore();
+            vi.useRealTimers();
+        });
+
+        const renderCounted = (ui: React.ReactElement, strict: boolean) => {
+            const counted = (
+                <React.Profiler
+                    id="count"
+                    onRender={() => {
+                        commits += 1;
+                        // Stop a loop: without act() React keeps running it in the background.
+                        if (commits > 200) throw new Error('Render loop: more than 200 commits');
+                    }}
+                >
+                    {ui}
+                </React.Profiler>
+            );
+            return render(strict ? <React.StrictMode>{counted}</React.StrictMode> : counted);
+        };
+
+        const expectNoLoop = () => {
+            const loopErrors = consoleError.mock.calls.filter((args: unknown[]) =>
+                args.some((a) => String(a).includes('Maximum update depth')),
+            );
+            expect(loopErrors).toHaveLength(0);
+            // A settled run commits about twice per keystroke; a loop commits hundreds of times.
+            expect(commits).toBeLessThan(60);
+        };
+
+        describe.each([false, true])('StrictMode: %s', (strict) => {
+            it.each<Save>(['sync', 'timeout', 'transition'])(
+                'saves a date typed fast into an empty field (parent saves %s)',
+                async (save) => {
+                    const onChange = vi.fn();
+                    const { container } = renderCounted(
+                        <SavingParent save={save} onChange={onChange} />,
+                        strict,
+                    );
+                    const input = getInput(container);
+                    const user = userEvent.setup({ delay: null });
+                    await user.click(input);
+                    await typeWithoutAct(() => user.type(input, '12052024'));
+                    await settle();
+
+                    expectNoLoop();
+                    expect(input.value).toBe('12/05/2024');
+                    expect(onChange).toHaveBeenCalledTimes(1);
+                    expect(sameDay(onChange.mock.calls[0]?.[0], 2024, 11, 5)).toBe(true);
+                    expect(screen.getByTestId('parent-value')).toHaveTextContent('Thu Dec 05 2024');
+                },
+            );
+
+            it.each<Save>(['sync', 'timeout', 'transition'])(
+                'saves a date typed fast over an existing date (parent saves %s)',
+                async (save) => {
+                    const onChange = vi.fn();
+                    const { container } = renderCounted(
+                        <SavingParent initial={new Date(1990, 5, 15)} save={save} onChange={onChange} />,
+                        strict,
+                    );
+                    const input = getInput(container);
+                    expect(input.value).toBe('06/15/1990');
+                    const user = userEvent.setup({ delay: null });
+                    await user.tripleClick(input);
+                    await typeWithoutAct(() => user.type(input, '12052024', { skipClick: true }));
+                    await settle();
+
+                    expectNoLoop();
+                    expect(input.value).toBe('12/05/2024');
+                    expect(onChange).toHaveBeenCalledTimes(1);
+                    expect(sameDay(onChange.mock.calls[0]?.[0], 2024, 11, 5)).toBe(true);
+                    expect(screen.getByTestId('parent-value')).toHaveTextContent('Thu Dec 05 2024');
+                },
+            );
+        });
+
+        it('saves a date typed 10 ms per keystroke (fake timers, parent saves after a timeout)', async () => {
+            const onChange = vi.fn();
+            const { container } = renderCounted(<SavingParent save="timeout" onChange={onChange} />, true);
+            const input = getInput(container);
+            await userEvent.setup({ delay: null }).click(input);
+            // Fake the clock for the keystroke delays and the parent's save only.
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+            const user = userEvent.setup({ delay: 10, advanceTimers: vi.advanceTimersByTime });
+            await typeWithoutAct(() => user.type(input, '12052024', { skipClick: true }));
+            await act(() => vi.advanceTimersByTimeAsync(100));
+
+            expectNoLoop();
+            expect(input.value).toBe('12/05/2024');
+            expect(onChange).toHaveBeenCalledTimes(1);
+            expect(sameDay(onChange.mock.calls[0]?.[0], 2024, 11, 5)).toBe(true);
+            expect(screen.getByTestId('parent-value')).toHaveTextContent('Thu Dec 05 2024');
+        });
+
+        it('keeps a partial date typed fast and reports nothing', async () => {
+            const onChange = vi.fn();
+            const { container } = renderCounted(<SavingParent save="timeout" onChange={onChange} />, true);
+            const input = getInput(container);
+            const user = userEvent.setup({ delay: null });
+            await user.click(input);
+            await typeWithoutAct(() => user.type(input, '120520'));
+            await settle();
+
+            expectNoLoop();
+            expect(input.value).toBe('12/05/20');
+            expect(onChange).not.toHaveBeenCalled();
+        });
+
+        it('saves a date typed fast into an uncontrolled field', async () => {
+            const onValueChange = vi.fn();
+            const { container } = renderCounted(<InputDate label="Birthday" onValueChange={onValueChange} />, true);
+            const input = getInput(container);
+            const user = userEvent.setup({ delay: null });
+            await user.click(input);
+            await typeWithoutAct(() => user.type(input, '12052024'));
+            await settle();
+
+            expectNoLoop();
+            expect(input.value).toBe('12/05/2024');
+            expect(onValueChange).toHaveBeenCalledTimes(1);
+            expect(sameDay(onValueChange.mock.calls[0]?.[0], 2024, 11, 5)).toBe(true);
         });
     });
 });
