@@ -74,6 +74,9 @@ function Input({
   // The mask value onValueChange last saw. The mask starts at '' (useIMask's
   // initial state), so the mount pass is not a change and is not reported.
   const lastSeenMaskValue = useRef<string>('');
+  // Values reported to the caller that the `value` prop has not come back with
+  // yet, oldest first. See the controlled-value sync below.
+  const unackedReports = useRef<string[]>([]);
   const [showPassword, setShowPassword] = useState(false);
   // Stable mask reference — see maskKey() above. Without this, an inline mask
   // object passed by the caller re-inits imask every render and loops. The memo
@@ -108,6 +111,10 @@ function Input({
     if (IValue === syncedMaskValue.current) {
       syncedMaskValue.current = null;
       return;
+    }
+    if (value !== undefined) {
+      // Capped: a caller that never passes some reports back must not grow it forever.
+      unackedReports.current = [...unackedReports.current.slice(-49), IValue];
     }
     onValueChange?.({ value: IValue, typedValue });
   }, [IValue]);
@@ -160,6 +167,18 @@ function Input({
     const next = value === null ? '' : String(value);
     const valueChanged = lastSyncedValue.current !== value;
     lastSyncedValue.current = value;
+    // A new `value` equal to something the user typed is the caller catching up
+    // with that keystroke, not a new value. When the user types fast, it arrives
+    // after later keystrokes have changed the mask; writing it would put old
+    // text over new, report it again, and loop. Echoes come back in order, so
+    // drop that report and every older one.
+    if (valueChanged) {
+      const reported = unackedReports.current.indexOf(next);
+      if (reported !== -1) {
+        unackedReports.current.splice(0, reported + 1);
+        return;
+      }
+    }
     if (maskRef.current.value === next) {
       return; // already in sync (e.g. echo of the user's own keystroke)
     }
@@ -168,6 +187,7 @@ function Input({
     }
     maskRef.current.value = next;
     maskRef.current.updateValue();
+    unackedReports.current = [];
     // Record the normalized result so the onValueChange effect above can tell
     // this IValue change came from our sync (not a user edit) and skip the echo.
     syncedMaskValue.current = maskRef.current.value;

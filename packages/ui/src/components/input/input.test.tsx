@@ -1,6 +1,8 @@
 /// <reference types="@testing-library/jest-dom" />
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, configure, fireEvent, getConfig, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import * as React from 'react';
 import { createRef, useState } from 'react';
 import { Input } from './input.js';
 
@@ -84,6 +86,64 @@ describe('Input (sync echo guard)', () => {
         fireEvent.click(screen.getByText('set'));
         expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('programmatic');
         expect(onValueChange).not.toHaveBeenCalled();
+    });
+});
+
+describe('Input (fast typing, controlled)', () => {
+    it('keeps every keystroke when the value comes back after the next keystroke', async () => {
+        // In a browser the parent's re-render with the reported value can land after the next
+        // keystroke. testing-library's act() hides that, so type with act off.
+        const consoleError = vi.spyOn(console, 'error');
+        const onValueChange = vi.fn();
+        function Parent() {
+            const [value, setValue] = useState('');
+            return (
+                <Input
+                    label="Date"
+                    mask={{ mask: '00/00/0000' }}
+                    value={value}
+                    onValueChange={(v) => {
+                        onValueChange(v);
+                        setValue(v.value);
+                    }}
+                />
+            );
+        }
+        let commits = 0;
+        render(
+            <React.Profiler
+                id="count"
+                onRender={() => {
+                    commits += 1;
+                    if (commits > 200) throw new Error('Render loop: more than 200 commits');
+                }}
+            >
+                <Parent />
+            </React.Profiler>,
+        );
+        const input = screen.getByRole('textbox') as HTMLInputElement;
+        const user = userEvent.setup({ delay: null });
+        await user.click(input);
+        const g = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+        const { eventWrapper, asyncWrapper } = getConfig();
+        configure({ eventWrapper: (cb) => cb(), asyncWrapper: (cb) => cb() });
+        g.IS_REACT_ACT_ENVIRONMENT = false;
+        try {
+            await user.type(input, '12052024', { skipClick: true });
+        } finally {
+            g.IS_REACT_ACT_ENVIRONMENT = true;
+            configure({ eventWrapper, asyncWrapper });
+        }
+        await act(() => new Promise<void>((r) => setTimeout(r, 50)));
+
+        expect(input.value).toBe('12/05/2024');
+        expect(onValueChange).toHaveBeenLastCalledWith(expect.objectContaining({ value: '12/05/2024' }));
+        expect(commits).toBeLessThan(60);
+        const loopErrors = consoleError.mock.calls.filter((args: unknown[]) =>
+            args.some((a) => String(a).includes('Maximum update depth')),
+        );
+        expect(loopErrors).toHaveLength(0);
+        consoleError.mockRestore();
     });
 });
 

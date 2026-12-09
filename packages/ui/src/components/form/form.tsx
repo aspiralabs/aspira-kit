@@ -61,6 +61,7 @@ export const Form = <T extends z.ZodType<any, any>>({
         handleSubmit,
         watch,
         reset,
+        getValues,
         formState: { errors },
     } = methods;
 
@@ -331,7 +332,12 @@ export const Form = <T extends z.ZodType<any, any>>({
                         return React.cloneElement(child, {
                             ...child.props,
                             name: fieldName,
-                            value: field.value,
+                            // The stored value, not `field.value`: react-hook-form gives a field
+                            // whose value is undefined its default value back, so a cleared date
+                            // with a default would show the default again. getValues() returns
+                            // undefined for a cleared field and the default before mount and after
+                            // reset(), and submit and validation read the same stored value.
+                            value: getValues(fieldName),
                             onChange: field.onChange,
                             onBlur: field.onBlur,
                             error,

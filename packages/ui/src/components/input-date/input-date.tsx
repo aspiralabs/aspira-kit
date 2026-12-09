@@ -81,21 +81,38 @@ function InputDate({
 
     const [internalDate, setInternalDate] = React.useState<Date | undefined>(defaultValue);
     const currentDate: Date | undefined = controlledByParent ? value : internalDate;
+    const canonical = toDisplayString(currentDate, format);
 
-    // Keep an internal input string so the user can type freely (including intermediate
-    // invalid states). We re-sync it whenever the canonical date changes from the outside.
-    const [displayValue, setDisplayValue] = React.useState<string>(() =>
-        toDisplayString(currentDate, format),
-    );
-    const lastEmittedRef = React.useRef<string>(toDisplayString(currentDate, format));
+    // `committedText` is the text of the date the field holds: one the user typed or picked, or one
+    // the parent set. It is the Input's `value`, so the Input writes it into the mask only when it
+    // changes; partial text the user is still typing never goes through React state. The Input
+    // recognizes a committed date the user just typed and leaves the mask alone.
+    const [committedText, setCommittedText] = React.useState<string>(canonical);
+    // The text of the date last reported to the parent or taken from it. Used to report each change
+    // once.
+    const lastEmittedRef = React.useRef<string>(canonical);
+    // Dates reported to the parent that its `value` has not caught up to yet, oldest first. A parent
+    // that saves asynchronously (a server action, then a refresh) passes earlier dates back a few
+    // renders late; those are not changes and must not overwrite what the user has typed since.
+    const pendingRef = React.useRef<string[]>([]);
+    const lastCanonicalRef = React.useRef<string>(canonical);
 
+    // Follow the parent's (or internal) date. Compared as display text, so a new Date object for
+    // the same day is not a change.
     React.useEffect(() => {
-        const canonical = toDisplayString(currentDate, format);
-        if (canonical !== lastEmittedRef.current) {
-            lastEmittedRef.current = canonical;
-            setDisplayValue(canonical);
+        if (canonical === lastCanonicalRef.current) return;
+        lastCanonicalRef.current = canonical;
+        const pendingIndex = pendingRef.current.indexOf(canonical);
+        if (pendingIndex !== -1) {
+            // The parent caught up to a date we reported.
+            pendingRef.current.splice(0, pendingIndex + 1);
+            return;
         }
-    }, [currentDate, format]);
+        // A date the parent set itself.
+        pendingRef.current = [];
+        lastEmittedRef.current = canonical;
+        setCommittedText(canonical);
+    }, [canonical]);
 
     // Out-of-range check for typed dates. Paints the input error (the caller's `error`
     // takes precedence, since Form wires it via RHF).
@@ -107,41 +124,24 @@ function InputDate({
     );
 
     const fireChange = (next: Date | undefined) => {
+        const nextText = toDisplayString(next, format);
+        lastEmittedRef.current = nextText;
+        pendingRef.current.push(nextText);
+        setCommittedText(nextText);
         if (!controlledByParent) setInternalDate(next);
         onValueChange?.(next);
         onChange?.(next);
     };
 
     const handleInputChange = ({ value: nextString }: { value: string; typedValue: unknown }) => {
-        // ECHO GUARD (controlled mode only). The Input is driven by `displayValue` (via its
-        // `defaultValue`), which — in controlled mode — we re-derive from the parent-owned
-        // `currentDate`. When we push that canonical string into imask, imask reports it
-        // back through `onValueChange`. That echo (or the user retyping the current date) is not
-        // a change: emit nothing, just keep the display on the canonical string. Anything else,
-        // including an empty string, is a real edit of the field. The Input only reports actual
-        // changes of the mask's value, never a stale one replayed by React, so an empty string
-        // here means the user cleared the field and must reach the parent as `undefined`.
-        if (controlledByParent) {
-            const canonical = toDisplayString(currentDate, format);
-            if (nextString === canonical) {
-                setDisplayValue(canonical);
-                setRangeError(undefined);
-                return;
-            }
-        }
-
-        // Track what the user typed so the Input's `defaultValue` matches its mask, and a later
-        // re-sync from the parent is seen as a change.
-        setDisplayValue(nextString);
-
+        // Called for each edit of the mask by the user (the Input does not report its own writes
+        // of `committedText`). Report a change only for a complete, valid date or an empty field,
+        // and only when it differs from the last date reported or taken from the parent.
         const trimmed = nextString?.trim() ?? '';
 
         if (!trimmed) {
             setRangeError(undefined);
-            if (lastEmittedRef.current !== '') {
-                lastEmittedRef.current = '';
-                fireChange(undefined);
-            }
+            if (lastEmittedRef.current !== '') fireChange(undefined);
             return;
         }
 
@@ -163,27 +163,16 @@ function InputDate({
         }
 
         setRangeError(undefined);
-        const formatted = toDisplayString(parsed, format);
-        // Dedupe: don't re-fire when the canonical value matches what we already emitted
-        // (e.g. imask echoes our own externally-driven value back to us on sync).
-        if (lastEmittedRef.current !== formatted) {
-            lastEmittedRef.current = formatted;
-            fireChange(parsed);
-        }
+        if (lastEmittedRef.current !== toDisplayString(parsed, format)) fireChange(parsed);
     };
 
     const handleCalendarSelect = (date: Date | undefined) => {
         if (!date) {
-            lastEmittedRef.current = '';
-            setDisplayValue('');
             setRangeError(undefined);
             fireChange(undefined);
             setOpen(false);
             return;
         }
-        const nextString = toDisplayString(date, format);
-        lastEmittedRef.current = nextString;
-        setDisplayValue(nextString);
         setRangeError(undefined);
         setViewMonth(date);
         fireChange(date);
@@ -206,10 +195,9 @@ function InputDate({
                 name={name}
                 label={label}
                 placeholder={placeholder ?? format}
-                // Input is imask-backed; `defaultValue` is the contract it uses to re-sync its
-                // internal mask state when the string changes externally. Passing `value` fights
-                // with imask's own input management.
-                defaultValue={displayValue}
+                // Controlled by the committed date only. Feeding the mask's own text back in lags a
+                // keystroke behind when the user types fast, writes old text over new and loops.
+                value={committedText}
                 mask={DATE_MASK}
                 onValueChange={handleInputChange}
                 disabled={disabled}
