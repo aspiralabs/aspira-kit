@@ -484,10 +484,10 @@ describe('InputDate', () => {
             await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
             expect(sameDay(onSubmit.mock.calls[1]?.[0]?.birthdate, 2000, 11, 25)).toBe(true);
 
-            // The clear reaches the form. (What the field shows afterwards is react-hook-form's
-            // call: a Controller whose value is undefined reads back its default value.)
+            // The clear reaches the form, and the field stays empty instead of showing the default.
             await user.tripleClick(input);
             await user.keyboard('{Backspace}');
+            expect(input.value).toBe('');
             await user.click(screen.getByText('Submit'));
             await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(3));
             expect(onSubmit.mock.calls[2]?.[0]?.birthdate).toBeUndefined();
