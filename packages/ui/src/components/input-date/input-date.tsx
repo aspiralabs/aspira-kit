@@ -89,15 +89,6 @@ function InputDate({
     );
     const lastEmittedRef = React.useRef<string>(toDisplayString(currentDate, format));
 
-    // Guards the initial empty-string fire that the underlying Input + imask emits on
-    // mount (before its `defaultValue` effect has pushed our canonical value into imask).
-    // Without this guard, a Form-controlled InputDate would emit `undefined` back to RHF
-    // on mount, RHF would re-render, and the cycle would repeat → render loop.
-    const mountedRef = React.useRef(false);
-    React.useEffect(() => {
-        mountedRef.current = true;
-    }, []);
-
     React.useEffect(() => {
         const canonical = toDisplayString(currentDate, format);
         if (canonical !== lastEmittedRef.current) {
@@ -122,33 +113,28 @@ function InputDate({
     };
 
     const handleInputChange = ({ value: nextString }: { value: string; typedValue: unknown }) => {
-        setDisplayValue(nextString);
-
-        const trimmed = nextString?.trim() ?? '';
-
-        // Input fires an initial empty onValueChange on mount — ignore it so we don't
-        // clobber an externally-provided Date before imask has been hydrated.
-        if (!mountedRef.current && !trimmed && lastEmittedRef.current !== '') {
-            return;
-        }
-
         // ECHO GUARD (controlled mode only). The Input is driven by `displayValue` (via its
         // `defaultValue`), which — in controlled mode — we re-derive from the parent-owned
-        // `currentDate`. When we push that canonical value into imask, imask re-emits it back
-        // through `onValueChange`, and mid-rewrite often emits a transient empty string first.
-        // Acting on those echoes (clearing `displayValue` → emitting `undefined` → re-syncing
-        // the mask → another echo …) has no fixed point and spins into an infinite update loop.
-        // So while a canonical value is present and controlled, ignore an incoming string that
-        // is either that same value (a full echo) or empty (a transient mid-rewrite echo).
-        // Uncontrolled mode is unaffected — there is no external re-derivation to echo against,
-        // so genuine clears/edits flow through normally.
+        // `currentDate`. When we push that canonical string into imask, imask reports it
+        // back through `onValueChange`. That echo (or the user retyping the current date) is not
+        // a change: emit nothing, just keep the display on the canonical string. Anything else,
+        // including an empty string, is a real edit of the field. The Input only reports actual
+        // changes of the mask's value, never a stale one replayed by React, so an empty string
+        // here means the user cleared the field and must reach the parent as `undefined`.
         if (controlledByParent) {
             const canonical = toDisplayString(currentDate, format);
-            if (canonical !== '' && (nextString === canonical || trimmed === '')) {
-                if (displayValue !== canonical) setDisplayValue(canonical);
+            if (nextString === canonical) {
+                setDisplayValue(canonical);
+                setRangeError(undefined);
                 return;
             }
         }
+
+        // Track what the user typed so the Input's `defaultValue` matches its mask, and a later
+        // re-sync from the parent is seen as a change.
+        setDisplayValue(nextString);
+
+        const trimmed = nextString?.trim() ?? '';
 
         if (!trimmed) {
             setRangeError(undefined);

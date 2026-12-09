@@ -1,6 +1,8 @@
 /// <reference types="@testing-library/jest-dom" />
+import * as React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { InputDate } from './input-date.js';
 import { Form } from '../form/index.js';
@@ -10,6 +12,63 @@ import { Button } from '../button/index.js';
 const typeInto = (el: HTMLElement, value: string) => {
     fireEvent.input(el, { target: { value } });
 };
+
+const getInput = (container: HTMLElement) => container.querySelector('input') as HTMLInputElement;
+
+const sameDay = (date: unknown, y: number, m: number, d: number) =>
+    date instanceof Date && date.getFullYear() === y && date.getMonth() === m && date.getDate() === d;
+
+// A render loop between InputDate and its mask runs inside React's passive effects, which React
+// does not always cut off, so the test would hang instead of failing. The Profiler counts commits
+// and throws past a bound that no settled mount comes near.
+const MAX_COMMITS = 50;
+function LoopGuard({ children }: { children: React.ReactNode }) {
+    const commits = React.useRef(0);
+    return (
+        <React.Profiler
+            id="loop-guard"
+            onRender={() => {
+                commits.current += 1;
+                if (commits.current > MAX_COMMITS) {
+                    throw new Error(`Render loop: more than ${MAX_COMMITS} commits`);
+                }
+            }}
+        >
+            {children}
+        </React.Profiler>
+    );
+}
+
+// A parent that owns the date, the way a page or a form library does.
+function ControlledDate({
+    initial,
+    onChange,
+    onValueChange,
+}: {
+    initial?: Date;
+    onChange?: (d: Date | undefined) => void;
+    onValueChange?: (d: Date | undefined) => void;
+}) {
+    const [value, setValue] = React.useState<Date | undefined>(initial);
+    const shown = value?.toDateString() ?? 'none';
+    return (
+        <>
+            <InputDate
+                label="Birthday"
+                value={value}
+                onChange={(d) => {
+                    onChange?.(d);
+                    setValue(d);
+                }}
+                onValueChange={onValueChange}
+            />
+            <button type="button" onClick={() => setValue(new Date(2001, 1, 3))}>
+                Set from parent
+            </button>
+            <output data-testid="parent-value">{shown}</output>
+        </>
+    );
+}
 
 describe('InputDate', () => {
     describe('rendering', () => {
@@ -229,6 +288,215 @@ describe('InputDate', () => {
             const input = container.querySelector('input') as HTMLInputElement;
             expect(input).toBeDisabled();
             expect(screen.getByRole('button', { name: /Open calendar/ })).toBeDisabled();
+        });
+    });
+
+    describe('controlled with an initial date', () => {
+        let consoleError: ReturnType<typeof vi.spyOn>;
+        beforeEach(() => {
+            consoleError = vi.spyOn(console, 'error');
+        });
+        afterEach(() => {
+            consoleError.mockRestore();
+        });
+
+        const expectNoUpdateDepthError = () => {
+            const loopErrors = consoleError.mock.calls.filter((args: unknown[]) =>
+                args.some((a) => String(a).includes('Maximum update depth')),
+            );
+            expect(loopErrors).toHaveLength(0);
+        };
+
+        it('renders the date without a render loop', () => {
+            const onChange = vi.fn();
+            const { container } = render(
+                <LoopGuard>
+                    <ControlledDate initial={new Date(1990, 5, 15)} onChange={onChange} />
+                </LoopGuard>,
+            );
+            expect(getInput(container).value).toBe('06/15/1990');
+            expect(onChange).not.toHaveBeenCalled();
+            expectNoUpdateDepthError();
+        });
+
+        it('renders the date without a render loop under React.StrictMode', () => {
+            const onChange = vi.fn();
+            const { container } = render(
+                <React.StrictMode>
+                    <LoopGuard>
+                        <ControlledDate initial={new Date(1990, 5, 15)} onChange={onChange} />
+                    </LoopGuard>
+                </React.StrictMode>,
+            );
+            expect(getInput(container).value).toBe('06/15/1990');
+            // Mounting must not clear the parent's date.
+            expect(onChange).not.toHaveBeenCalled();
+            expect(screen.getByTestId('parent-value')).toHaveTextContent('Fri Jun 15 1990');
+            expectNoUpdateDepthError();
+        });
+
+        it('follows a value set by the parent', async () => {
+            const user = userEvent.setup();
+            const onChange = vi.fn();
+            const { container } = render(
+                <React.StrictMode>
+                    <LoopGuard>
+                        <ControlledDate initial={new Date(1990, 5, 15)} onChange={onChange} />
+                    </LoopGuard>
+                </React.StrictMode>,
+            );
+            await user.click(screen.getByText('Set from parent'));
+            expect(getInput(container).value).toBe('02/03/2001');
+            expect(onChange).not.toHaveBeenCalled();
+            expectNoUpdateDepthError();
+        });
+
+        it('fires onChange once when a new valid date is typed', () => {
+            const onChange = vi.fn();
+            const { container } = render(
+                <React.StrictMode>
+                    <LoopGuard>
+                        <ControlledDate initial={new Date(1990, 5, 15)} onChange={onChange} />
+                    </LoopGuard>
+                </React.StrictMode>,
+            );
+            typeInto(getInput(container), '12/25/2000');
+            expect(onChange).toHaveBeenCalledTimes(1);
+            expect(sameDay(onChange.mock.calls[0]?.[0], 2000, 11, 25)).toBe(true);
+            expect(getInput(container).value).toBe('12/25/2000');
+            expectNoUpdateDepthError();
+        });
+
+        it('clears to undefined when the text is selected and Backspace is pressed', async () => {
+            const user = userEvent.setup();
+            const onChange = vi.fn();
+            const onValueChange = vi.fn();
+            const { container } = render(
+                <LoopGuard>
+                    <ControlledDate
+                        initial={new Date(1990, 5, 15)}
+                        onChange={onChange}
+                        onValueChange={onValueChange}
+                    />
+                </LoopGuard>,
+            );
+            const input = getInput(container);
+            await user.tripleClick(input);
+            await user.keyboard('{Backspace}');
+
+            expect(input.value).toBe('');
+            expect(onChange).toHaveBeenCalledTimes(1);
+            expect(onChange).toHaveBeenLastCalledWith(undefined);
+            expect(onValueChange).toHaveBeenCalledTimes(1);
+            expect(onValueChange).toHaveBeenLastCalledWith(undefined);
+            expect(screen.getByTestId('parent-value')).toHaveTextContent('none');
+            expectNoUpdateDepthError();
+        });
+
+        it('clears to undefined when the selected day is clicked again in the calendar', async () => {
+            const user = userEvent.setup();
+            const onChange = vi.fn();
+            const onValueChange = vi.fn();
+            const { container } = render(
+                <LoopGuard>
+                    <ControlledDate
+                        initial={new Date(1990, 5, 15)}
+                        onChange={onChange}
+                        onValueChange={onValueChange}
+                    />
+                </LoopGuard>,
+            );
+            await user.click(screen.getByRole('button', { name: /Open calendar/ }));
+            const selectedDay = document.querySelector(
+                'button[data-selected-single="true"]',
+            ) as HTMLButtonElement;
+            expect(selectedDay).toHaveTextContent('15');
+            await user.click(selectedDay);
+
+            expect(onChange).toHaveBeenLastCalledWith(undefined);
+            expect(onValueChange).toHaveBeenLastCalledWith(undefined);
+            expect(getInput(container).value).toBe('');
+            expect(screen.getByTestId('parent-value')).toHaveTextContent('none');
+        });
+    });
+
+    describe('uncontrolled with a defaultValue', () => {
+        it('types a new date and then clears it with Backspace', async () => {
+            const user = userEvent.setup();
+            const onValueChange = vi.fn();
+            const { container } = render(
+                <React.StrictMode>
+                    <LoopGuard>
+                        <InputDate
+                            label="Birthday"
+                            defaultValue={new Date(1990, 5, 15)}
+                            onValueChange={onValueChange}
+                        />
+                    </LoopGuard>
+                </React.StrictMode>,
+            );
+            const input = getInput(container);
+            expect(input.value).toBe('06/15/1990');
+            expect(onValueChange).not.toHaveBeenCalled();
+
+            typeInto(input, '03/14/2021');
+            expect(onValueChange).toHaveBeenCalledTimes(1);
+            expect(sameDay(onValueChange.mock.calls[0]?.[0], 2021, 2, 14)).toBe(true);
+
+            await user.tripleClick(input);
+            await user.keyboard('{Backspace}');
+            expect(input.value).toBe('');
+            expect(onValueChange).toHaveBeenCalledTimes(2);
+            expect(onValueChange).toHaveBeenLastCalledWith(undefined);
+        });
+    });
+
+    describe('form integration with an initial date', () => {
+        it('mounts under StrictMode, keeps the date, and submits undefined after a Backspace clear', async () => {
+            const user = userEvent.setup();
+            const consoleError = vi.spyOn(console, 'error');
+            const onSubmit = vi.fn();
+            const schema = z.object({ birthdate: z.date().optional() });
+
+            const { container } = render(
+                <React.StrictMode>
+                    <LoopGuard>
+                        <Form
+                            schema={schema}
+                            defaultValues={{ birthdate: new Date(1990, 5, 15) }}
+                            onSubmit={onSubmit}
+                        >
+                            <InputDate name="birthdate" label="Birthday" />
+                            <Button type="submit">Submit</Button>
+                        </Form>
+                    </LoopGuard>
+                </React.StrictMode>,
+            );
+            const input = getInput(container);
+            expect(input.value).toBe('06/15/1990');
+
+            await user.click(screen.getByText('Submit'));
+            await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+            expect(sameDay(onSubmit.mock.calls[0]?.[0]?.birthdate, 1990, 5, 15)).toBe(true);
+
+            typeInto(input, '12/25/2000');
+            await user.click(screen.getByText('Submit'));
+            await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+            expect(sameDay(onSubmit.mock.calls[1]?.[0]?.birthdate, 2000, 11, 25)).toBe(true);
+
+            // The clear reaches the form. (What the field shows afterwards is react-hook-form's
+            // call: a Controller whose value is undefined reads back its default value.)
+            await user.tripleClick(input);
+            await user.keyboard('{Backspace}');
+            await user.click(screen.getByText('Submit'));
+            await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(3));
+            expect(onSubmit.mock.calls[2]?.[0]?.birthdate).toBeUndefined();
+
+            const loopErrors = consoleError.mock.calls.filter((args: unknown[]) =>
+                args.some((a) => String(a).includes('Maximum update depth')),
+            );
+            expect(loopErrors).toHaveLength(0);
+            consoleError.mockRestore();
         });
     });
 });

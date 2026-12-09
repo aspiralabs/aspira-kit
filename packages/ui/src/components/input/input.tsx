@@ -67,10 +67,13 @@ function Input({
   const lastSyncedValue = useRef<React.ComponentProps<'input'>['value']>(undefined);
   // The mask value we last wrote programmatically (from the controlled-value
   // sync below). Used to distinguish user edits from our own sync writes so we
-  // don't echo a sync back to the parent and loop. Starts '' to swallow the
-  // mask's empty initial emission on mount. One-shot: consumed by the first
-  // matching echo, otherwise clearing a field back to '' would never be reported.
-  const syncedMaskValue = useRef<string | null>('');
+  // don't echo a sync back to the parent and loop. One-shot: consumed by the
+  // first matching echo, otherwise clearing a field back to '' would never be
+  // reported.
+  const syncedMaskValue = useRef<string | null>(null);
+  // The mask value onValueChange last saw. The mask starts at '' (useIMask's
+  // initial state), so the mount pass is not a change and is not reported.
+  const lastSeenMaskValue = useRef<string>('');
   const [showPassword, setShowPassword] = useState(false);
   // Stable mask reference — see maskKey() above. Without this, an inline mask
   // object passed by the caller re-inits imask every render and loops. The memo
@@ -87,11 +90,21 @@ function Input({
   } = useIMask(maskOpts);
 
   // Propagate changes to the caller — but only genuine user edits. When the
-  // controlled-value sync below (or the mask mount) writes a `value` INTO the
-  // mask, IValue changes too; echoing that back would drive the parent's state,
-  // re-render, and re-sync forever (parent `value` and mask IValue endlessly
-  // swap). Skip the echo when IValue matches the value we last wrote ourselves.
+  // controlled-value sync below writes a `value` INTO the mask, IValue changes
+  // too; echoing that back would drive the parent's state, re-render, and
+  // re-sync forever (parent `value` and mask IValue endlessly swap). Skip the
+  // echo when IValue matches the value we last wrote ourselves.
+  //
+  // Only report an actual change of IValue. React can run this effect again
+  // without IValue changing (StrictMode replays every effect on mount, and so
+  // does a remount under <Activity>); reporting then would hand the caller a
+  // stale value, typically the mask's initial '' while the field already shows
+  // its value, and a caller that feeds it back in flips the field forever.
   useEffect(() => {
+    if (IValue === lastSeenMaskValue.current) {
+      return;
+    }
+    lastSeenMaskValue.current = IValue;
     if (IValue === syncedMaskValue.current) {
       syncedMaskValue.current = null;
       return;
