@@ -1,0 +1,18 @@
+# Build context for apps/docs/Dockerfile (context = repo root). Keep the workspace manifests,
+# the lockfile, patches/, tsconfig.base.json, packages/ui, packages/config and apps/docs.
+**/node_modules
+**/.next
+**/dist
+**/*.tsbuildinfo
+**/.turbo
+**/.DS_Store
+**/*.log
+.git
+.github
+.packs
+.changeset
+.work
+.worktrees
+specs
+**/.env
+**/.env.*

@@ -10,7 +10,6 @@ import dayjs from 'dayjs'
 import NiceModal, { useModal } from '@ebay/nice-modal-react'
 import { toast } from 'sonner'
 import { z } from 'zod/v3'
-import { highlight } from 'sugar-high'
 import * as UI from '@aspiralabs/ui'
 
 const { cn } = UI
@@ -23,13 +22,12 @@ function Lead({ children }: { children: ReactNode }) {
   return <p className="text-lg text-foreground-subtext">{children}</p>
 }
 
-function codeText(children: ReactNode): string | undefined {
-  if (typeof children === 'string') {
-    return children
-  }
-  if (children && typeof children === 'object' && 'props' in children) {
-    const inner = (children as { props: { children?: ReactNode } }).props.children
-    return typeof inner === 'string' ? inner : undefined
+// A fenced block arrives as <pre><code>…</code></pre>, already highlighted on
+// the server (lib/highlight.ts). Its <code> must render bare, not through the
+// inline-code renderer below, so the pre unwraps it.
+function fencedCode(children: ReactNode): ComponentProps<'code'> | undefined {
+  if (React.isValidElement<ComponentProps<'code'>>(children)) {
+    return children.props
   }
   return undefined
 }
@@ -51,17 +49,11 @@ const markdown = {
   ),
   pre: ({ className, children, ...props }: ComponentProps<'pre'>) => {
     const base = 'mt-3 overflow-x-auto rounded-lg border border-border bg-surface p-4 text-sm leading-relaxed'
-    const text = codeText(children)
-    if (text) {
-      return (
-        <pre className={cn(base, className)} {...props}>
-          <code dangerouslySetInnerHTML={{ __html: highlight(text) }} />
-        </pre>
-      )
-    }
+    const code = fencedCode(children)
     return (
       <pre className={cn(base, className)} {...props}>
-        {children}
+        {code && <code className={code.className}>{code.children}</code>}
+        {!code && children}
       </pre>
     )
   },
