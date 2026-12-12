@@ -1,6 +1,6 @@
 # On every push to main that touches the site or what it renders: build the design-system image
-# (apps/docs/Dockerfile, context = repo root), push it to DO Container Registry tagged by commit SHA
-# and :main, then point the Dokploy app for design.aspiralabs.co at the SHA tag and deploy it.
+# (apps/docs/Dockerfile, context = repo root), push it to GitHub Container Registry (ghcr.io/aspiralabs/aspira-design-system)
+# tagged by commit SHA and :main, then point the Dokploy app for design.aspiralabs.co at the SHA tag and deploy it.
 # Rollback: re-run an earlier successful run of this workflow (Actions > Design deploy > the run > Re-run all jobs);
 # it builds and deploys that run's commit. "Run workflow" by hand builds the head of the chosen branch.
 name: Design deploy
@@ -25,21 +25,25 @@ permissions:
   contents: read
 
 env:
-  REGISTRY: registry.digitalocean.com
-  IMAGE: aspira-design-system
+  REGISTRY: ghcr.io
+  # Lowercase owner, hard-coded: image names must be lowercase.
+  IMAGE: aspiralabs/aspira-design-system
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Log in to DO Container Registry
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.DOCR_PUSH_TOKEN }}
-          password: ${{ secrets.DOCR_PUSH_TOKEN }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -47,8 +51,11 @@ jobs:
           file: apps/docs/Dockerfile
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ vars.DOCR_NAME }}/${{ env.IMAGE }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ vars.DOCR_NAME }}/${{ env.IMAGE }}:main
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}:main
+          # Links the ghcr.io package to this repository.
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -60,7 +67,7 @@ jobs:
       DOKPLOY_CORE_API_KEY: ${{ secrets.DOKPLOY_CORE_API_KEY }}
       APP_ID: ${{ vars.DESIGN_DOKPLOY_APP_ID }}
       # The env context is not available at job level, so the image name is spelled out (matches env above).
-      IMAGE_REF: registry.digitalocean.com/${{ vars.DOCR_NAME }}/aspira-design-system:${{ github.sha }}
+      IMAGE_REF: ghcr.io/aspiralabs/aspira-design-system:${{ github.sha }}
       TAG: ${{ github.sha }}
     steps:
       - name: Deploy ${{ github.sha }} to design.aspiralabs.co
