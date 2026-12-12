@@ -22,12 +22,13 @@ export default async function ViewLayout({ children, params }: { children: React
 
   // Two columns. The left one is the title cell over the sidebar, one element at
   // one width (--docs-rail), so its right border runs unbroken from the top of the
-  // page to the bottom. The header's bottom border spans only the right column.
+  // page to the bottom. The title cell's bottom border and the header's sit on the
+  // same pixel row and meet at that right border.
   return (
     <div className="flex h-dvh bg-background text-foreground">
       <div className="flex w-(--docs-rail) shrink-0 flex-col border-r border-border">
-        {/* pb-px: the header beside it is 64px including its bottom border, so this centres the title on the tabs' line. */}
-        <div className="flex h-16 shrink-0 items-center pb-px pl-8">
+        {/* Same h-16 and border-b as the header beside it, so the two bottom borders form one rule across the page and the title centres on the tabs' line. */}
+        <div className="flex h-16 shrink-0 items-center border-b border-border pl-8">
           <h1 className="whitespace-nowrap text-2xl font-semibold text-foreground">Design System</h1>
         </div>
         <aside className="min-h-0 flex-1">
