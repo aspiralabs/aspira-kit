@@ -10,8 +10,8 @@ export function generateStaticParams() {
   return VIEWS.map((v) => ({ view: v.id }))
 }
 
-// Mirrors SAAS_BOILER's Page.Header (title, divider, tab buttons) and the
-// DocsView split (sidebar + scrolling main) from admin/design-system.
+// Mirrors SAAS_BOILER's Page.Header (title, tab buttons) and the DocsView
+// split (sidebar + scrolling main) from admin/design-system.
 export default async function ViewLayout({ children, params }: { children: ReactNode; params: Promise<{ view: string }> }) {
   const { view } = await params
   const meta = VIEWS.find((v) => v.id === view)
@@ -20,13 +20,26 @@ export default async function ViewLayout({ children, params }: { children: React
   }
   const nav = navFor(meta.id)
 
+  // Two columns. The left one is the title cell over the sidebar, one element at
+  // one width (--docs-rail), so its right border runs unbroken from the top of the
+  // page to the bottom. The header's bottom border spans only the right column.
   return (
-    <div className="flex h-dvh flex-col bg-background text-foreground">
-      <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b border-border bg-background px-8">
-        <div className="flex min-w-0 items-center gap-3">
+    <div className="flex h-dvh bg-background text-foreground">
+      <div className="flex w-(--docs-rail) shrink-0 flex-col border-r border-border">
+        {/* pb-px: the header beside it is 64px including its bottom border, so this centres the title on the tabs' line. */}
+        <div className="flex h-16 shrink-0 items-center pb-px pl-8">
           <h1 className="whitespace-nowrap text-2xl font-semibold text-foreground">Design System</h1>
-          <div className="h-5 w-px shrink-0 bg-border" />
-          <div className="flex items-center gap-1">
+        </div>
+        <aside className="min-h-0 flex-1">
+          <ScrollArea className="h-full" viewPortClassName="p-4">
+            <Sidebar view={meta.id} nav={nav} />
+          </ScrollArea>
+        </aside>
+      </div>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b border-border bg-background pr-8 pl-3">
+          <div className="flex min-w-0 items-center gap-1">
             {VIEWS.map((v) => {
               const variant = v.id === meta.id && 'default' || 'ghost'
               return (
@@ -36,20 +49,12 @@ export default async function ViewLayout({ children, params }: { children: React
               )
             })}
           </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-3">
-          <span className="text-xs text-muted-foreground">@aspiralabs/ui {uiVersion()}</span>
-          <ThemeToggle />
-        </div>
-      </header>
-
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <aside className="w-56 shrink-0 border-r border-border">
-          <ScrollArea className="h-full" viewPortClassName="p-4">
-            <Sidebar view={meta.id} nav={nav} />
-          </ScrollArea>
-        </aside>
-        <main className="min-w-0 flex-1 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-3">
+            <span className="text-xs text-muted-foreground">@aspiralabs/ui {uiVersion()}</span>
+            <ThemeToggle />
+          </div>
+        </header>
+        <main className="min-h-0 flex-1 overflow-hidden">
           <ScrollArea className="h-full">
             <div className="mx-auto max-w-5xl px-10 py-16">{children}</div>
           </ScrollArea>

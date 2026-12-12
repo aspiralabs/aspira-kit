@@ -2,3 +2,9 @@
 @import "@aspiralabs/ui/tokens.css";
 @source "../../../packages/ui/dist";
 @source "../../../packages/ui/docs";   /* classes used inside <Demo> blocks in the MDX */
+
+/* One width for the left column: the "Design System" title cell and the sidebar
+   below it are the same element (app/[view]/layout.tsx), sized by this. */
+:root {
+  --docs-rail: 14rem;
+}
