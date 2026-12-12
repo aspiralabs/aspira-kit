@@ -17,3 +17,5 @@ SAAS_BOILER used contentlayer2 and mdx-bundler. Next 16 builds with Turbopack an
 ```bash
 pnpm dev        # from the kit root: ui in watch mode plus this site on :3100
 ```
+
+Code fences are highlighted at compile time: `lib/highlight.ts` plugs Shiki into the MDX compile in `lib/mdx.ts`, so the highlighted markup is part of the compiled doc and no highlighter reaches the browser. The theme's colours are CSS variables (`--code-*` in `app/globals.css`, one set for light and one for dark), so code follows the theme toggle.

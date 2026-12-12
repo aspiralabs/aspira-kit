@@ -8,3 +8,29 @@
 :root {
   --docs-rail: 14rem;
 }
+
+/* Code highlighting palette, read by the Shiki theme in lib/highlight.ts.
+   Quiet on purpose: greys and whites, muted accents for keys, strings and types. */
+:root {
+  --code-fg: #2a2e39;
+  --code-comment: #80858f;
+  --code-punctuation: #737a89;
+  --code-keyword: #5c6373;
+  --code-string: #4d6a3a;
+  --code-constant: #85621f;
+  --code-function: #1a1d27;
+  --code-type: #3b5a80;
+  --code-key: #6a5888;
+}
+
+.dark {
+  --code-fg: #d4d7de;
+  --code-comment: #6b7180;
+  --code-punctuation: #7d8494;
+  --code-keyword: #959cab;
+  --code-string: #b3c29f;
+  --code-constant: #d3b98f;
+  --code-function: #eceef2;
+  --code-type: #a5b9d3;
+  --code-key: #b8afcb;
+}
