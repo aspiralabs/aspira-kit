@@ -19,3 +19,24 @@ pnpm dev        # from the kit root: ui in watch mode plus this site on :3100
 ```
 
 Code fences are highlighted at compile time: `lib/highlight.ts` plugs Shiki into the MDX compile in `lib/mdx.ts`, so the highlighted markup is part of the compiled doc and no highlighter reaches the browser. The theme's colours are CSS variables (`--code-*` in `app/globals.css`, one set for light and one for dark), so code follows the theme toggle.
+
+## Deploy
+
+The site is published at https://design.aspiralabs.co as the image `registry.digitalocean.com/<DOCR_NAME>/aspira-design-system`, built from `apps/docs/Dockerfile` with the repo root as context (it needs `packages/ui`: the site imports its `dist` and reads its `docs/*.mdx` at runtime):
+
+```bash
+docker build -f apps/docs/Dockerfile -t aspira-design-system .   # from the kit root
+docker run -p 3000:3000 aspira-design-system
+```
+
+`next.config.ts` builds with `output: 'standalone'`, traced from the monorepo root, so the runner image holds only `server.js`, its traced `node_modules` (including the package's MDX) and `.next/static`. No GitHub Packages token is needed: every `@aspiralabs/*` dependency is a workspace link.
+
+`.github/workflows/design-deploy.yml` runs on every push to `main` that touches `apps/docs`, `packages/ui`, the lockfile or the workspace manifests (and by hand from the Actions tab; to roll back, re-run an earlier successful run, which deploys that run's commit). It pushes `:<sha>` and `:main`, then calls the Dokploy API: `application.update` to the `:<sha>` image, `application.deploy`, and waits up to 10 minutes for status `done`.
+
+| Name | Kind | What |
+| --- | --- | --- |
+| `DOCR_PUSH_TOKEN` | secret | DigitalOcean API token with registry write; used as both username and password |
+| `DOKPLOY_URL` | secret | Dokploy base URL (the workflow calls `<url>/api/...`) |
+| `DOKPLOY_CORE_API_KEY` | secret | Dokploy API key for the org that owns the app |
+| `DOCR_NAME` | variable | the DO Container Registry name |
+| `DESIGN_DOKPLOY_APP_ID` | variable | the Dokploy application id of design.aspiralabs.co |

@@ -1,0 +1,91 @@
+# On every push to main that touches the site or what it renders: build the design-system image
+# (apps/docs/Dockerfile, context = repo root), push it to DO Container Registry tagged by commit SHA
+# and :main, then point the Dokploy app for design.aspiralabs.co at the SHA tag and deploy it.
+# Rollback: re-run an earlier successful run of this workflow (Actions > Design deploy > the run > Re-run all jobs);
+# it builds and deploys that run's commit. "Run workflow" by hand builds the head of the chosen branch.
+name: Design deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/docs/**
+      - packages/ui/**
+      - pnpm-lock.yaml
+      - package.json
+      - pnpm-workspace.yaml
+      - .github/workflows/design-deploy.yml
+  workflow_dispatch:
+
+concurrency:
+  group: design-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: registry.digitalocean.com
+  IMAGE: aspira-design-system
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to DO Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.DOCR_PUSH_TOKEN }}
+          password: ${{ secrets.DOCR_PUSH_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/docs/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ vars.DOCR_NAME }}/${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ vars.DOCR_NAME }}/${{ env.IMAGE }}:main
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+      DOKPLOY_CORE_API_KEY: ${{ secrets.DOKPLOY_CORE_API_KEY }}
+      APP_ID: ${{ vars.DESIGN_DOKPLOY_APP_ID }}
+      # The env context is not available at job level, so the image name is spelled out (matches env above).
+      IMAGE_REF: registry.digitalocean.com/${{ vars.DOCR_NAME }}/aspira-design-system:${{ github.sha }}
+      TAG: ${{ github.sha }}
+    steps:
+      - name: Deploy ${{ github.sha }} to design.aspiralabs.co
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*"; exit 1; }
+          [[ -n "$DOKPLOY_URL" ]] || die "secret DOKPLOY_URL is not set"
+          [[ -n "$DOKPLOY_CORE_API_KEY" ]] || die "secret DOKPLOY_CORE_API_KEY is not set"
+          [[ -n "$APP_ID" ]] || die "variable DESIGN_DOKPLOY_APP_ID is not set"
+
+          # The key goes to curl on stdin (-H @-), never on its command line or in the log.
+          dk_get() { printf 'x-api-key: %s\n' "$DOKPLOY_CORE_API_KEY" | curl -sS -m 60 --fail-with-body "$DOKPLOY_URL/api/$1${2:+?$2}" -H @- -H 'accept: application/json'; }
+          dk_post() { printf 'x-api-key: %s\n' "$DOKPLOY_CORE_API_KEY" | curl -sS -m 900 --fail-with-body -X POST "$DOKPLOY_URL/api/$1" -H @- -H 'content-type: application/json' -d "$2"; }
+
+          echo "▸ design ($APP_ID) -> $IMAGE_REF"
+          dk_post application.update "$(jq -nc --arg a "$APP_ID" --arg i "$IMAGE_REF" '{applicationId:$a, dockerImage:$i}')" >/dev/null
+          dk_post application.deploy "$(jq -nc --arg a "$APP_ID" --arg t "Deploy $TAG" '{applicationId:$a, title:$t}')" >/dev/null
+
+          start=$(date +%s); sleep 5
+          while :; do
+            STATUS=$(dk_get application.one "applicationId=$APP_ID" | jq -r '.applicationStatus')
+            case "$STATUS" in
+              done) echo "✔ deployed $TAG"; exit 0 ;;
+              error) die "deployment failed (check Dokploy logs for $APP_ID)" ;;
+            esac
+            (( $(date +%s) - start > 600 )) && die "timed out waiting for deployment ($STATUS)"
+            echo "  … $STATUS"; sleep 10
+          done
